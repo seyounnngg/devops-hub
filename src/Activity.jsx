@@ -1,144 +1,168 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getDeployments } from './api';
+import {
+  Button, Container, EmptyState, Icon, PageHeader, Skeleton, StatusBadge, cx, fullDate, isWeb, relativeTime,
+} from './components/ui';
+
+const FILTERS = [
+  { label: 'All', value: 'all' },
+  { label: 'Ready', value: 'ready' },
+  { label: 'Error', value: 'failed' },
+  { label: 'Stopped', value: 'stopped' },
+];
+
+function dayLabel(date) {
+  const d = new Date(date);
+  const today = new Date();
+  const yesterday = new Date(); yesterday.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return 'Today';
+  if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' });
+}
 
 export default function Activity() {
   const [activities, setActivities] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState('all'); // all | failed | running
+  const [filter, setFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const navigate = useNavigate();
 
   useEffect(() => {
-    const fetchActivities = async () => {
+    (async () => {
       try {
         const data = await getDeployments();
-        const sorted = data.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-        setActivities(sorted);
+        setActivities((Array.isArray(data) ? data : [])
+          .filter(isWeb)
+          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at)));
       } catch (err) {
         console.error(err);
       } finally {
         setLoading(false);
       }
-    };
-
-    fetchActivities();
+    })();
   }, []);
 
-  const getStatusColor = (status) => {
-    if (status === 'failed') return 'bg-red-500/10 text-red-400';
-    if (status === 'running' || status === 'completed') return 'bg-emerald-500/10 text-emerald-400';
-    return 'bg-amber-500/10 text-amber-400';
+  const groups = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    const items = activities
+      .filter(a => {
+        if (filter === 'failed') return a.status === 'failed';
+        if (filter === 'ready') return a.status === 'running' || a.status === 'completed';
+        if (filter === 'stopped') return a.status === 'stopped';
+        return true;
+      })
+      .filter(a => !q
+        || a.project_name?.toLowerCase().includes(q)
+        || a.repository_name?.toLowerCase().includes(q)
+        || a.branch?.toLowerCase().includes(q));
+    const out = [];
+    for (const a of items) {
+      const label = dayLabel(a.created_at);
+      if (!out.length || out[out.length - 1].label !== label) out.push({ label, items: [] });
+      out[out.length - 1].items.push(a);
+    }
+    return out;
+  }, [activities, filter, searchTerm]);
+
+  const open = (a) => {
+    localStorage.setItem('currentProject', a.project_name);
+    navigate('/detail');
   };
-
-  const getServiceLabel = (type) => {
-    if (type === 'web') return 'Web';
-    if (type === 'apk') return 'APK';
-    return 'Other';
-  };
-
-  if (loading) {
-    return <div className="p-8 text-zinc-400">Loading activity...</div>;
-  }
-
-  // Filtering logic - unique to Activity page
-  const filteredActivities = activities
-    .filter(a => {
-      if (filter === 'failed') return a.status === 'failed';
-      if (filter === 'running') return a.status === 'running' || a.status === 'completed';
-      return true;
-    })
-    .filter(a => 
-      a.project_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      a.service_type.toLowerCase().includes(searchTerm.toLowerCase())
-    );
 
   return (
-    <div className="max-w-5xl mx-auto">
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-6">
-        <div>
-          <h1 className="text-3xl font-semibold tracking-tight">Activity</h1>
-          <p className="text-zinc-400 mt-1">Detailed history and logs of all deployments</p>
+    <>
+      <PageHeader title="Activity" description="Every deployment across your projects, newest first." />
+      <Container className="pt-8">
+        <div className="mb-6 flex flex-col gap-3 sm:flex-row">
+          <div className="relative flex-1">
+            <Icon.Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+            <input
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search by project, repository or branch..."
+              className="input h-10 pl-9"
+              aria-label="Search activity"
+            />
+          </div>
+          <div className="flex h-10 items-center gap-0.5 rounded-md border border-line-strong bg-bg p-1">
+            {FILTERS.map(f => (
+              <button
+                key={f.value}
+                onClick={() => setFilter(f.value)}
+                className={cx(
+                  'h-full rounded px-3 text-13 transition-colors',
+                  filter === f.value ? 'bg-white/[0.08] text-white' : 'text-neutral-400 hover:text-neutral-100',
+                )}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
 
-      {/* Filters and Search - makes Activity distinct from Dashboard */}
-      <div className="flex flex-col md:flex-row gap-3 mb-6">
-        <div className="flex gap-2">
-          {[
-            { label: 'All', value: 'all' },
-            { label: 'Failed', value: 'failed' },
-            { label: 'Active', value: 'running' },
-          ].map(f => (
-            <button
-              key={f.value}
-              onClick={() => setFilter(f.value)}
-              className={`px-4 py-1.5 text-sm rounded-xl border transition ${
-                filter === f.value 
-                  ? 'bg-blue-600 text-white border-blue-600' 
-                  : 'border-zinc-700 hover:bg-zinc-800'
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
-
-        <input
-          type="text"
-          placeholder="Search by project or type..."
-          value={searchTerm}
-          onChange={(e) => setSearchTerm(e.target.value)}
-          className="flex-1 px-4 py-2 bg-zinc-900 border border-zinc-700 rounded-xl text-sm focus:outline-none focus:border-blue-500"
-        />
-      </div>
-
-      {filteredActivities.length === 0 ? (
-        <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-8 text-center">
-          <div className="text-5xl mb-4">📭</div>
-          <h3 className="text-lg font-medium mb-2">No activity yet</h3>
-          <p className="text-zinc-400">Start by creating your first deployment.</p>
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {filteredActivities.map((activity) => (
-            <div
-              key={activity.id}
-              onClick={() => {
-                localStorage.setItem('currentProject', activity.project_name);
-                navigate('/detail');
-              }}
-              className="bg-zinc-900 border border-zinc-800 hover:border-zinc-700 rounded-3xl p-5 flex items-center justify-between cursor-pointer transition group"
-            >
-              <div className="flex items-center gap-4">
-                <div className="text-xs px-2.5 py-1 bg-zinc-800 text-zinc-400 rounded-md">{getServiceLabel(activity.service_type)}</div>
-                <div>
-                  <div className="font-semibold tracking-tight">{activity.project_name}</div>
-                  <div className="text-sm text-zinc-400 mt-0.5">
-                    {new Date(activity.created_at).toLocaleString()}
-                  </div>
-                </div>
+        {loading ? (
+          <div className="overflow-hidden rounded-lg border border-line">
+            {[0, 1, 2, 3].map(i => (
+              <div key={i} className="flex items-center gap-4 border-b border-line px-5 py-4 last:border-0">
+                <Skeleton className="h-3.5 w-40" />
+                <Skeleton className="h-3.5 w-24" />
+                <Skeleton className="ml-auto h-3.5 w-16" />
               </div>
-
-              <div className="flex items-center gap-4">
-                <div className={`text-xs px-3 py-1 rounded-full font-medium ${getStatusColor(activity.status)}`}>
-                  {activity.status}
-                </div>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    localStorage.setItem('currentProject', activity.project_name);
-                    navigate('/detail');
-                  }}
-                  className="text-sm px-4 py-2 border border-zinc-700 hover:bg-zinc-800 rounded-2xl transition opacity-0 group-hover:opacity-100"
-                >
-                  View
-                </button>
+            ))}
+          </div>
+        ) : groups.length === 0 ? (
+          <EmptyState
+            icon={<Icon.Terminal size={18} />}
+            title={activities.length === 0 ? 'No activity yet' : 'Nothing matches'}
+            description={activities.length === 0 ? 'Deployments show up here as soon as you create one.' : 'Try a different search or filter.'}
+            action={activities.length === 0
+              ? <Button variant="primary" onClick={() => navigate('/create')}>New Project</Button>
+              : <Button onClick={() => { setFilter('all'); setSearchTerm(''); }}>Clear filters</Button>}
+          />
+        ) : (
+          <div className="space-y-8">
+            {groups.map(g => (
+              <div key={g.label}>
+                <h3 className="mb-2 px-1 text-13 font-medium text-neutral-500">{g.label}</h3>
+                <ul className="divide-y divide-line overflow-hidden rounded-lg border border-line bg-bg-raised">
+                  {g.items.map((a) => (
+                    <li key={a.id}>
+                      <button
+                        onClick={() => open(a)}
+                        className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-4 px-5 py-3.5 text-left transition-colors hover:bg-white/[0.02] sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_110px_90px_16px]"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-medium text-neutral-100">{a.project_name}</div>
+                          <div className="truncate text-13 text-neutral-500 sm:hidden">{relativeTime(a.created_at)}</div>
+                        </div>
+                        <div className="hidden min-w-0 items-center gap-3 text-13 text-neutral-400 sm:flex">
+                          {a.repository_name && (
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <Icon.Github size={13} className="text-neutral-500" />
+                              <span className="truncate">{a.repository_name}</span>
+                            </span>
+                          )}
+                          {a.branch && (
+                            <span className="flex shrink-0 items-center gap-1 font-mono text-xs text-neutral-500">
+                              <Icon.Branch size={12} />{a.branch}
+                            </span>
+                          )}
+                        </div>
+                        <StatusBadge status={a.status} className="justify-self-end sm:justify-self-start" />
+                        <span className="hidden text-right text-13 text-neutral-500 sm:block" title={fullDate(a.created_at)}>
+                          {relativeTime(a.created_at)}
+                        </span>
+                        <Icon.ChevronRight size={14} className="hidden text-neutral-600 sm:block" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
+            ))}
+          </div>
+        )}
+      </Container>
+    </>
   );
 }

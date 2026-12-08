@@ -1,381 +1,337 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { createProject, getRepositories, githubLoginUrl } from './api';
+import { Button, Container, Icon, Skeleton, cx, relativeTime, slugify } from './components/ui';
+import EnvVarEditor, { rowsToEnvObject } from './components/EnvVarEditor';
+
+// Mirrors the backend's NAME_RE so obvious mistakes are caught before the request.
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,98}[A-Za-z0-9]$|^[A-Za-z0-9]$/;
+
+function validateName(name) {
+    if (!name.trim()) return 'Project name is required.';
+    if (!NAME_RE.test(name)) return 'Use letters, numbers, dots, dashes or underscores. Must start and end with a letter or number.';
+    return '';
+}
+
+function Step({ n, label, active, done }) {
+    return (
+        <div className="flex items-center gap-2.5">
+            <span
+                className={cx(
+                    'flex h-6 w-6 items-center justify-center rounded-full border text-xs font-medium transition-colors',
+                    done ? 'border-transparent bg-white text-black'
+                        : active ? 'border-white/40 text-white'
+                            : 'border-line-strong text-neutral-500',
+                )}
+            >
+                {done ? <Icon.Check size={13} strokeWidth={2.5} /> : n}
+            </span>
+            <span className={cx('text-13', active || done ? 'text-neutral-100' : 'text-neutral-500')}>{label}</span>
+        </div>
+    );
+}
 
 function CreateProject() {
     const navigate = useNavigate();
 
-    const [step, setStep] = useState(1);
-
-    const [serviceType, setServiceType] = useState('web');
-
+    const [selectedRepo, setSelectedRepo] = useState(null);
     const [projectName, setProjectName] = useState('');
-    const [repository, setRepository] = useState('');
     const [branch, setBranch] = useState('main');
+    const [envVarRows, setEnvVarRows] = useState([]);
+    const [volumePath, setVolumePath] = useState('');
+    const [showAdvanced, setShowAdvanced] = useState(false);
 
     const [repositories, setRepositories] = useState([]);
+    const [reposLoading, setReposLoading] = useState(true);
     const [repoLoadError, setRepoLoadError] = useState(null);
+    const [repoQuery, setRepoQuery] = useState('');
 
-    // Web-only: list of { key, value } rows, converted to an object at submit time
-    const [envVarRows, setEnvVarRows] = useState([]);
-
-    // Web-only: in-container path (if any) that should survive redeploys via a named Docker volume
-    const [volumePath, setVolumePath] = useState('');
-
-    // Error shown only after user clicks Next with invalid input
     const [nameError, setNameError] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
-
-    // Use functional updates to avoid stale closure bugs
-    const nextStep = () => setStep((prev) => prev + 1);
-    const prevStep = () => setStep((prev) => prev - 1);
-
-    // Handle Next with validation (show error only on submit attempt)
-    const handleNext = () => {
-        if (step === 1) {
-            if (!projectName.trim()) {
-                setNameError('Please enter a project name.');
-                return;
-            }
-            setNameError(''); // clear error if valid
-        }
-        nextStep();
-    };
-
-    // Validation: prevent going next if required fields for current step are missing
-    const canGoNext = () => {
-        if (step === 1) return projectName.trim().length > 0;
-        if (step === 2) return repository !== '';
-        return true;
-    };
-
-    const handleDeploy = () => {
-        if (isSubmitting) return;
-        setIsSubmitting(true);
-
-        // 1. Save project name immediately so Progress page can start polling logs
-        localStorage.setItem('currentProject', projectName);
-
-        // 2. Navigate to Progress page immediately (user wants to see live logs right away)
-        navigate('/progress');
-
-        const envVars = envVarRows.reduce((acc, row) => {
-            if (row.key.trim()) acc[row.key.trim()] = row.value;
-            return acc;
-        }, {});
-
-        // 3. Fire the actual deployment request in the background (only once)
-        createProject({
-            name: projectName,
-            repository,
-            branch,
-            serviceType,
-            ...(serviceType === 'web' && Object.keys(envVars).length > 0 ? { envVars } : {}),
-            ...(serviceType === 'web' && volumePath.trim() ? { volumePath: volumePath.trim() } : {}),
-        }).catch((err) => {
-            console.error('Deployment request failed:', err);
-            // The Progress page keeps polling logs and will show the failure there.
-        }).finally(() => {
-            setIsSubmitting(false);
-        });
-    };
 
     useEffect(() => {
         async function loadRepositories() {
             try {
                 const response = await getRepositories();
-
                 if (Array.isArray(response)) {
                     setRepositories(response);
                     setRepoLoadError(null);
-                } else if (response?.error) {
-                    console.error("Repository load error from server:", response);
-                    setRepositories([]);
-                    setRepoLoadError(response.details || response.error || 'Unknown error');
                 } else {
                     setRepositories([]);
-                    setRepoLoadError('Failed to load repository list.');
+                    setRepoLoadError(response?.details || response?.error || 'Failed to load repository list.');
                 }
             } catch (err) {
                 console.error("Error loading repositories:", err);
                 setRepositories([]);
-                setRepoLoadError('Error occurred while calling GitHub API.');
+                setRepoLoadError(err.message || 'Error occurred while calling GitHub API.');
+            } finally {
+                setReposLoading(false);
             }
         }
-
         loadRepositories();
     }, []);
 
-    return (
-        <div className="max-w-2xl mx-auto">
-            {/* Premium Step Header - matches new Dashboard style */}
-            <div className="mb-8">
-                <div className="flex items-center justify-between mb-4">
-                    <div>
-                        <div className="uppercase tracking-[3px] text-[10px] font-semibold text-zinc-500 mb-1">DEPLOYMENT WIZARD</div>
-                        <h1 className="text-4xl font-semibold tracking-[-1.5px]">New Deployment</h1>
-                    </div>
-                    <div className="text-right">
-                        <div className="text-sm font-medium text-white">Step {step} of 3</div>
-                        <div className="text-[10px] text-zinc-500 tracking-wide">PROGRESS</div>
-                    </div>
-                </div>
+    const visibleRepos = useMemo(() => {
+        const q = repoQuery.trim().toLowerCase();
+        const sorted = [...repositories].sort((a, b) =>
+            new Date(b.pushed_at || b.updated_at || 0) - new Date(a.pushed_at || a.updated_at || 0));
+        return q ? sorted.filter(r => (r.full_name || r.name).toLowerCase().includes(q)) : sorted;
+    }, [repositories, repoQuery]);
 
-                {/* Progress Bar - dark premium */}
-                <div className="w-full bg-zinc-900 border border-zinc-800 rounded-full h-2 overflow-hidden">
-                    <div
-                        className="bg-white h-2 rounded-full transition-all duration-300"
-                        style={{ width: `${(step / 3) * 100}%` }}
-                    />
-                </div>
+    const chooseRepo = (repo) => {
+        setSelectedRepo(repo);
+        setProjectName(slugify(repo.name));
+        setBranch(repo.default_branch || 'main');
+        setNameError('');
+        window.scrollTo({ top: 0 });
+    };
+
+    const handleDeploy = () => {
+        if (isSubmitting || !selectedRepo) return;
+        const err = validateName(projectName);
+        if (err) { setNameError(err); return; }
+        setIsSubmitting(true);
+
+        // Progress page polls logs by project name, so save it before navigating.
+        localStorage.setItem('currentProject', projectName);
+        navigate('/progress');
+
+        const envVars = rowsToEnvObject(envVarRows);
+        // Fire the deploy request in the background; Progress shows the outcome via logs.
+        createProject({
+            name: projectName,
+            repository: selectedRepo.name,
+            branch: branch.trim() || 'main',
+            serviceType: 'web',
+            ...(Object.keys(envVars).length > 0 ? { envVars } : {}),
+            ...(volumePath.trim() ? { volumePath: volumePath.trim() } : {}),
+        }).catch((e) => {
+            console.error('Deployment request failed:', e);
+        }).finally(() => {
+            setIsSubmitting(false);
+        });
+    };
+
+    return (
+        <>
+            <div className="border-b border-line">
+                <Container className="py-8 sm:py-10">
+                    <button
+                        onClick={() => (selectedRepo ? setSelectedRepo(null) : navigate('/dashboard'))}
+                        className="mb-4 inline-flex items-center gap-1.5 text-13 text-neutral-400 transition hover:text-neutral-100"
+                    >
+                        <Icon.ArrowLeft size={14} />
+                        {selectedRepo ? 'Choose a different repository' : 'Back'}
+                    </button>
+                    <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.03em] text-white sm:text-[32px]">
+                        {selectedRepo ? 'Configure Project' : "Let's build something new."}
+                    </h1>
+                    <p className="mt-1.5 text-sm text-neutral-400">
+                        {selectedRepo
+                            ? 'Review the settings below, then deploy. You can change most of them later.'
+                            : 'Import a Git repository to deploy it as a web service on hgu.app.'}
+                    </p>
+                    <div className="mt-6 flex items-center gap-4">
+                        <Step n={1} label="Import" active={!selectedRepo} done={!!selectedRepo} />
+                        <div className="h-px w-8 bg-line-strong" />
+                        <Step n={2} label="Configure" active={!!selectedRepo} />
+                        <div className="h-px w-8 bg-line-strong" />
+                        <Step n={3} label="Deploy" />
+                    </div>
+                </Container>
             </div>
 
-            <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 sm:p-8 shadow-xl">
-
-                {step === 1 && (
-                    <div>
-                        <h3 className="text-xl font-semibold tracking-tight mb-2">Project Name</h3>
-                        <p className="text-sm text-zinc-400 mb-4">This name will be used for your deployment URL and container.</p>
-
-                        <input
-                            type="text"
-                            placeholder="my-awesome-project"
-                            value={projectName}
-                            onChange={(e) => {
-                                setProjectName(e.target.value);
-                                if (nameError) setNameError('');
-                            }}
-                            className={`w-full px-5 py-3.5 rounded-2xl text-lg bg-zinc-950 border border-zinc-800 text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/60 transition ${
-                                nameError
-                                    ? 'border-red-500 focus:border-red-500'
-                                    : 'border-zinc-800'
-                            }`}
-                        />
-                        {nameError && (
-                            <p className="text-red-400 text-sm mt-2 font-medium">
-                                {nameError}
-                            </p>
-                        )}
-                    </div>
-                )}
-
-                {step === 2 && (
-                    <div>
-                        <h3 className="text-xl font-semibold tracking-tight mb-6">Select GitHub Repository</h3>
-
-                        <div className="space-y-6">
-                            <div>
-                                <label className="block text-xs font-semibold tracking-[1px] text-zinc-400 mb-2 uppercase">
-                                    Repository
-                                </label>
-                                <select
-                                    value={repository}
-                                    onChange={(e) => setRepository(e.target.value)}
-                                    className="w-full px-5 py-3.5 rounded-2xl bg-zinc-950 border border-zinc-800 text-white text-lg focus:outline-none focus:border-white/60"
-                                >
-                                    <option value="">Select a repository...</option>
-                                    {Array.isArray(repositories) && repositories.map((repo) => (
-                                        <option key={repo.id} value={repo.name}>
-                                            {repo.name}
-                                        </option>
-                                    ))}
-                                </select>
+            <Container className="pt-8">
+                {!selectedRepo ? (
+                    /* ---------- Step 1: Import Git Repository ---------- */
+                    <div className="mx-auto max-w-2xl overflow-hidden rounded-lg border border-line bg-bg-raised">
+                        <div className="border-b border-line p-5">
+                            <h2 className="text-base font-semibold text-neutral-100">Import Git Repository</h2>
+                            <div className="mt-4 flex gap-2">
+                                <div className="flex h-9 items-center gap-2 rounded-md border border-line-strong bg-bg px-3 text-13 text-neutral-300">
+                                    <Icon.Github size={15} />
+                                    <span className="hidden sm:inline">GitHub</span>
+                                </div>
+                                <div className="relative flex-1">
+                                    <Icon.Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+                                    <input
+                                        autoFocus
+                                        value={repoQuery}
+                                        onChange={(e) => setRepoQuery(e.target.value)}
+                                        placeholder="Search..."
+                                        className="input pl-9"
+                                        aria-label="Search repositories"
+                                    />
+                                </div>
                             </div>
+                        </div>
 
-                            {repoLoadError && (
-                                <div className="p-5 bg-red-950/30 border border-red-900 rounded-2xl">
-                                    <p className="text-red-400 text-sm mb-4 font-medium">
-                                        Failed to load repositories from GitHub.<br />
-                                        {repoLoadError}
-                                    </p>
-                                    <div className="flex gap-3">
-                                        <button
-                                            onClick={() => { window.location.href = githubLoginUrl(true); }}
-                                            className="px-4 py-2 text-sm bg-red-600 hover:bg-red-500 text-white rounded-xl transition"
-                                        >
-                                            Reconnect GitHub
-                                        </button>
-                                        <button
-                                            onClick={() => window.location.reload()}
-                                            className="px-4 py-2 text-sm bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl transition"
-                                        >
-                                            Retry
-                                        </button>
+                        {repoLoadError ? (
+                            <div className="p-6">
+                                <div className="rounded-lg border border-red-500/25 bg-red-500/[0.06] p-4">
+                                    <div className="text-sm font-medium text-red-200">Couldn't load repositories from GitHub</div>
+                                    <div className="mt-1 text-13 text-red-200/70">{repoLoadError}</div>
+                                    <div className="mt-4 flex gap-2">
+                                        <Button variant="primary" onClick={() => { window.location.href = githubLoginUrl(true); }}>
+                                            <Icon.Github size={14} /> Reconnect GitHub
+                                        </Button>
+                                        <Button onClick={() => window.location.reload()}>Retry</Button>
                                     </div>
                                 </div>
-                            )}
-
-                            <div>
-                                <label className="block text-xs font-semibold tracking-[1px] text-zinc-400 mb-2 uppercase">
-                                    Branch
-                                </label>
-                                <input
-                                    type="text"
-                                    value={branch}
-                                    onChange={(e) => setBranch(e.target.value)}
-                                    placeholder="main"
-                                    className="w-full px-5 py-3.5 rounded-2xl bg-zinc-950 border border-zinc-800 text-white text-lg placeholder:text-zinc-500 focus:outline-none focus:border-white/60"
-                                />
                             </div>
-                        </div>
-                    </div>
-                )}
-
-                {step === 3 && (
-                    <div>
-                        <h3 className="text-xl font-semibold tracking-tight mb-2">What kind of project are you deploying?</h3>
-                        <p className="text-sm text-zinc-400 mb-6">Review your selection, then deploy.</p>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-8">
-                            {[
-                                { type: 'web', label: 'Web Service', desc: 'React, Next.js, Node, Python, Java, Go — or bring your own Dockerfile', accent: 'sky' },
-                                { type: 'apk', label: 'APK Build', desc: 'Flutter, React Native, or Android — signed APK + AAB', accent: 'violet' },
-                            ].map((item) => {
-                                const isActive = serviceType === item.type;
-                                return (
-                                    <div
-                                        key={item.type}
-                                        onClick={() => setServiceType(item.type)}
-                                        className={`group p-5 border-2 rounded-3xl cursor-pointer transition-all ${
-                                            isActive
-                                                ? `border-${item.accent}-500 bg-zinc-950`
-                                                : 'border-zinc-800 hover:border-zinc-700 bg-zinc-900/60'
-                                        }`}
-                                    >
-                                        <div className={`inline-block text-xs font-semibold tracking-widest mb-3 px-2.5 py-0.5 rounded-full ${
-                                            isActive
-                                                ? `bg-${item.accent}-500/10 text-${item.accent}-400`
-                                                : 'bg-zinc-800 text-zinc-500 group-hover:bg-zinc-700'
-                                        }`}>
-                                            {item.label.toUpperCase()}
-                                        </div>
-                                        <div className="font-semibold text-lg tracking-tight text-white">{item.label}</div>
-                                        <div className="text-sm text-zinc-400 mt-1.5 leading-snug">{item.desc}</div>
+                        ) : reposLoading ? (
+                            <div className="divide-y divide-line">
+                                {[0, 1, 2, 3, 4].map(i => (
+                                    <div key={i} className="flex items-center gap-3 px-5 py-4">
+                                        <Skeleton className="h-6 w-6 rounded-full" />
+                                        <Skeleton className="h-3.5 w-48" />
+                                        <Skeleton className="ml-auto h-8 w-16" />
                                     </div>
-                                );
-                            })}
-                        </div>
+                                ))}
+                            </div>
+                        ) : visibleRepos.length === 0 ? (
+                            <div className="px-5 py-12 text-center text-13 text-neutral-500">
+                                {repoQuery ? `No repositories match “${repoQuery}”.` : 'No repositories found on your GitHub account.'}
+                            </div>
+                        ) : (
+                            <ul className="max-h-[460px] divide-y divide-line overflow-y-auto">
+                                {visibleRepos.map((repo) => (
+                                    <li key={repo.id} className="group flex items-center gap-3 px-5 py-3.5 transition-colors hover:bg-white/[0.02]">
+                                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line-strong bg-bg text-neutral-400">
+                                            <Icon.Github size={14} />
+                                        </div>
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex items-center gap-2">
+                                                <span className="truncate text-sm font-medium text-neutral-100">{repo.name}</span>
+                                                {repo.private && <Icon.Lock size={12} className="text-neutral-500" />}
+                                                {(repo.pushed_at || repo.updated_at) && (
+                                                    <span className="hidden shrink-0 text-13 text-neutral-500 sm:inline">· {relativeTime(repo.pushed_at || repo.updated_at)}</span>
+                                                )}
+                                            </div>
+                                            {repo.language && <div className="text-xs text-neutral-500">{repo.language}</div>}
+                                        </div>
+                                        <Button variant="primary" size="sm" onClick={() => chooseRepo(repo)}>Import</Button>
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                    </div>
+                ) : (
+                    /* ---------- Step 2: Configure ---------- */
+                    <div className="mx-auto grid max-w-4xl grid-cols-1 gap-6 lg:grid-cols-[260px_1fr]">
+                        {/* Source summary */}
+                        <aside className="space-y-5 lg:pt-1">
+                            <div>
+                                <div className="mb-2 text-2xs font-medium uppercase tracking-wider text-neutral-500">Importing from GitHub</div>
+                                <div className="flex items-center gap-2 text-sm font-medium text-neutral-100">
+                                    <Icon.Github size={15} />
+                                    <span className="truncate">{selectedRepo.full_name || selectedRepo.name}</span>
+                                </div>
+                                <div className="mt-1.5 flex items-center gap-1.5 text-13 text-neutral-400">
+                                    <Icon.Branch size={13} />
+                                    <span className="font-mono text-xs">{branch || 'main'}</span>
+                                </div>
+                            </div>
+                            <div className="border-t border-line pt-5">
+                                <div className="mb-2 text-2xs font-medium uppercase tracking-wider text-neutral-500">Domain</div>
+                                <div className="break-all font-mono text-xs text-neutral-300">
+                                    {slugify(projectName || selectedRepo.name)}.hgu.app
+                                </div>
+                            </div>
+                            <div className="border-t border-line pt-5 text-13 leading-relaxed text-neutral-500">
+                                Framework is detected automatically (React, Next.js, Node, Python, Java, Go) — or bring your own Dockerfile.
+                            </div>
+                        </aside>
 
-                        {serviceType === 'web' && (
-                            <div className="mb-8">
-                                <div className="flex items-center justify-between mb-2">
-                                    <label className="text-xs font-semibold tracking-[1px] text-zinc-400 uppercase">
-                                        Environment Variables <span className="normal-case text-zinc-500">(optional)</span>
-                                    </label>
+                        <div className="overflow-hidden rounded-lg border border-line bg-bg-raised">
+                            <div className="space-y-6 p-5 sm:p-6">
+                                <div>
+                                    <label className="label" htmlFor="project-name">Project Name</label>
+                                    <input
+                                        id="project-name"
+                                        value={projectName}
+                                        onChange={(e) => { setProjectName(e.target.value); if (nameError) setNameError(''); }}
+                                        className={cx('input', nameError && 'input-error')}
+                                        placeholder="my-project"
+                                        spellCheck={false}
+                                    />
+                                    {nameError ? (
+                                        <p className="mt-1.5 text-13 text-red-400">{nameError}</p>
+                                    ) : (
+                                        <p className="hint mt-1.5">Used for the container and your <span className="font-mono text-xs">.hgu.app</span> subdomain.</p>
+                                    )}
+                                </div>
+
+                                <div>
+                                    <label className="label" htmlFor="branch">Branch</label>
+                                    <div className="relative">
+                                        <Icon.Branch size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+                                        <input
+                                            id="branch"
+                                            value={branch}
+                                            onChange={(e) => setBranch(e.target.value)}
+                                            className="input pl-9 font-mono text-13"
+                                            placeholder="main"
+                                            spellCheck={false}
+                                        />
+                                    </div>
+                                    <p className="hint mt-1.5">Pushes to this branch redeploy the project automatically.</p>
+                                </div>
+
+                                <div className="rounded-md border border-line">
                                     <button
                                         type="button"
-                                        onClick={() => setEnvVarRows(rows => [...rows, { key: '', value: '' }])}
-                                        className="text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg transition"
+                                        onClick={() => setShowAdvanced(s => !s)}
+                                        className="flex w-full items-center gap-2 px-4 py-3 text-left text-sm font-medium text-neutral-200 transition hover:bg-white/[0.02]"
+                                        aria-expanded={showAdvanced}
                                     >
-                                        + Add variable
+                                        <Icon.ChevronRight size={14} className={cx('text-neutral-500 transition-transform', showAdvanced && 'rotate-90')} />
+                                        Environment Variables &amp; Storage
+                                        {envVarRows.filter(r => r.key.trim()).length > 0 && (
+                                            <span className="ml-auto font-mono text-2xs text-neutral-500">
+                                                {envVarRows.filter(r => r.key.trim()).length} set
+                                            </span>
+                                        )}
                                     </button>
-                                </div>
-                                {envVarRows.length === 0 ? (
-                                    <p className="text-xs text-zinc-500">
-                                        None set. Your app will run with just the standard container environment.
-                                    </p>
-                                ) : (
-                                    <div className="space-y-2">
-                                        {envVarRows.map((row, i) => (
-                                            <div key={i} className="flex gap-2">
+                                    {showAdvanced && (
+                                        <div className="space-y-6 border-t border-line px-4 py-4">
+                                            <EnvVarEditor rows={envVarRows} onChange={setEnvVarRows} />
+                                            <div>
+                                                <label className="label" htmlFor="volume">
+                                                    Persistent Data Path <span className="font-normal text-neutral-500">(optional)</span>
+                                                </label>
                                                 <input
-                                                    type="text"
-                                                    placeholder="KEY"
-                                                    value={row.key}
-                                                    onChange={(e) => setEnvVarRows(rows => rows.map((r, ri) => ri === i ? { ...r, key: e.target.value } : r))}
-                                                    className="w-2/5 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-white text-sm font-mono placeholder:text-zinc-600 focus:outline-none focus:border-white/60"
+                                                    id="volume"
+                                                    value={volumePath}
+                                                    onChange={(e) => setVolumePath(e.target.value)}
+                                                    className="input font-mono text-13"
+                                                    placeholder="/app/data"
+                                                    spellCheck={false}
                                                 />
-                                                <input
-                                                    type="text"
-                                                    placeholder="value"
-                                                    value={row.value}
-                                                    onChange={(e) => setEnvVarRows(rows => rows.map((r, ri) => ri === i ? { ...r, value: e.target.value } : r))}
-                                                    className="flex-1 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-white text-sm font-mono placeholder:text-zinc-600 focus:outline-none focus:border-white/60"
-                                                />
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setEnvVarRows(rows => rows.filter((_, ri) => ri !== i))}
-                                                    className="px-3 text-zinc-500 hover:text-red-400 transition"
-                                                    aria-label="Remove variable"
-                                                >
-                                                    ✕
-                                                </button>
+                                                <p className="hint mt-1.5">
+                                                    In-container path backed by a persistent volume, so uploads or a database file survive redeploys.
+                                                </p>
                                             </div>
-                                        ))}
-                                    </div>
-                                )}
+                                        </div>
+                                    )}
+                                </div>
                             </div>
-                        )}
-
-                        {serviceType === 'web' && (
-                            <div className="mb-8">
-                                <label className="text-xs font-semibold tracking-[1px] text-zinc-400 uppercase block mb-2">
-                                    Persistent Data Path <span className="normal-case text-zinc-500">(optional)</span>
-                                </label>
-                                <p className="text-xs text-zinc-500 mb-2">
-                                    If your app writes files it needs to keep (uploads, a database file, generated
-                                    output), enter the in-container path here — e.g. <code className="text-zinc-400">/app/data</code>.
-                                    It'll be backed by a persistent volume that survives redeploys.
-                                </p>
-                                <input
-                                    type="text"
-                                    placeholder="/app/data"
-                                    value={volumePath}
-                                    onChange={(e) => setVolumePath(e.target.value)}
-                                    className="w-full px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-white text-sm font-mono placeholder:text-zinc-600 focus:outline-none focus:border-white/60"
-                                />
+                            <div className="border-t border-line bg-bg p-4 sm:px-6">
+                                <Button
+                                    variant="primary"
+                                    size="lg"
+                                    className="w-full justify-center"
+                                    loading={isSubmitting}
+                                    onClick={handleDeploy}
+                                >
+                                    Deploy
+                                </Button>
                             </div>
-                        )}
-
-                        <div className="text-xs font-semibold tracking-[1px] text-zinc-400 mb-1.5 uppercase">Summary</div>
-                        <div className="text-sm text-zinc-300 space-y-1">
-                            <div><span className="text-zinc-500">Project:</span> {projectName}</div>
-                            <div><span className="text-zinc-500">Repository:</span> {repository || '—'}</div>
-                            <div><span className="text-zinc-500">Branch:</span> {branch}</div>
                         </div>
                     </div>
                 )}
-
-                <div className="flex justify-between items-center pt-8 mt-8 border-t border-zinc-800">
-                    {step > 1 ? (
-                        <button
-                            onClick={prevStep}
-                            className="px-6 py-2.5 text-sm font-medium border border-zinc-700 hover:bg-zinc-800 text-zinc-300 rounded-2xl transition"
-                        >
-                            Back
-                        </button>
-                    ) : (
-                        <div />
-                    )}
-
-                    {step < 3 ? (
-                        <button
-                            onClick={handleNext}
-                            disabled={!canGoNext()}
-                            className={`px-7 py-2.5 text-sm font-semibold rounded-2xl transition flex items-center gap-2 ${
-                                canGoNext()
-                                    ? 'bg-white text-black hover:bg-zinc-100 active:bg-zinc-200'
-                                    : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
-                            }`}
-                        >
-                            Continue
-                        </button>
-                    ) : (
-                        <button
-                            onClick={handleDeploy}
-                            disabled={isSubmitting}
-                            className={`px-7 py-2.5 text-sm font-semibold rounded-2xl transition flex items-center gap-2 ${
-                                isSubmitting
-                                    ? 'bg-emerald-800 text-white/60 cursor-not-allowed'
-                                    : 'bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white'
-                            }`}
-                        >
-                            {isSubmitting ? 'Deploying...' : 'Deploy Now'}
-                        </button>
-                    )}
-                </div>
-            </div>
-        </div>
+            </Container>
+        </>
     );
 }
 

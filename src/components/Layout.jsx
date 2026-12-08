@@ -1,115 +1,117 @@
-import { useState, useEffect } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate, useLocation, Link } from 'react-router-dom';
+import { Button, Icon, Menu, MenuItem, MenuSeparator, cx } from './ui';
 
-const navItems = [
-  { label: 'Dashboard', path: '/dashboard', icon: '📊' },
-  { label: 'New Deployment', path: '/create', icon: '🚀' },
-  { label: 'Activity', path: '/activity', icon: '📜' },
-  { label: 'Settings', path: '/settings', icon: '⚙️' },
+const tabs = [
+  { label: 'Overview', path: '/dashboard', match: (p) => p === '/' || p === '/dashboard' || p === '/detail' || p === '/progress' },
+  { label: 'Activity', path: '/activity', match: (p) => p === '/activity' },
+  { label: 'Settings', path: '/settings', match: (p) => p === '/settings' },
 ];
 
-export default function Layout({ children, onLogout }) {
-  const navigate = useNavigate();
-  const location = useLocation();
-  const [sidebarOpen, setSidebarOpen] = useState(false);
+export function LogoMark({ size = 24 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#fafafa" />
+      <path d="M10 9v14M22 9v14M10 16h12" stroke="#0a0a0a" strokeWidth="3" strokeLinecap="round" />
+    </svg>
+  );
+}
 
-  // Close sidebar on route change (mobile)
-  useEffect(() => {
-    setSidebarOpen(false);
-  }, [location.pathname]);
+function Avatar({ username, size = 24 }) {
+  if (!username) {
+    return <span className="block rounded-full bg-gradient-to-br from-neutral-600 to-neutral-800" style={{ width: size, height: size }} />;
+  }
+  return (
+    <img
+      src={`https://github.com/${encodeURIComponent(username)}.png?size=${size * 2}`}
+      alt=""
+      width={size}
+      height={size}
+      className="rounded-full bg-neutral-800 ring-1 ring-white/10"
+    />
+  );
+}
+
+export default function Layout({ children, onLogout, user }) {
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col lg:flex-row">
-      {/* Mobile Top Bar */}
-      <div className="lg:hidden flex items-center justify-between p-4 bg-zinc-900 border-b border-zinc-800">
-        <div className="flex items-center gap-3">
-          <div className="w-8 h-8 bg-white rounded-xl flex items-center justify-center">
-            <span className="text-zinc-900 font-bold text-[10px] tracking-[-0.5px]">HGU</span>
+    <div className="min-h-screen bg-bg text-neutral-200">
+      <header className="sticky top-0 z-40 border-b border-line bg-bg/80 backdrop-blur-md supports-[backdrop-filter]:bg-bg/70">
+        {/* Top row: scope + actions */}
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            <Link to="/dashboard" className="flex items-center gap-2.5 rounded-md" aria-label="DevOps Hub home">
+              <LogoMark />
+              <span className="hidden text-sm font-semibold tracking-tight text-white sm:inline">DevOps Hub</span>
+            </Link>
+            <svg width="16" height="16" viewBox="0 0 24 24" className="shrink-0 text-neutral-700" aria-hidden="true">
+              <path d="M16.88 3.55 7.12 20.45" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+            <div className="flex min-w-0 items-center gap-2">
+              <Avatar username={user?.username} size={20} />
+              <span className="truncate text-sm font-medium text-neutral-200">{user?.username || 'Personal'}</span>
+            </div>
           </div>
-          <div>
-            <div className="font-semibold tracking-tight">DevOps Hub</div>
-            <div className="text-[10px] text-zinc-500 -mt-0.5">Handong University</div>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          {onLogout && (
-            <button
-              onClick={onLogout}
-              className="px-3 py-1.5 text-sm text-red-400 hover:text-red-300 hover:bg-zinc-800 rounded-lg transition"
+
+          <div className="flex items-center gap-2">
+            <Button variant="primary" size="sm" onClick={() => navigate('/create')} className="hidden sm:inline-flex">
+              <Icon.Plus size={14} strokeWidth={2} />
+              New Project
+            </Button>
+            <Button variant="secondary" size="icon" onClick={() => navigate('/create')} className="sm:hidden" aria-label="New project">
+              <Icon.Plus size={15} strokeWidth={2} />
+            </Button>
+            <Menu
+              trigger={({ toggle, open }) => (
+                <button
+                  type="button"
+                  onClick={toggle}
+                  aria-expanded={open}
+                  className="rounded-full transition hover:opacity-80"
+                  aria-label="Account menu"
+                >
+                  <Avatar username={user?.username} size={30} />
+                </button>
+              )}
             >
-              Logout
-            </button>
-          )}
-          <button
-            onClick={() => setSidebarOpen(!sidebarOpen)}
-            className="p-2 rounded-lg hover:bg-zinc-800"
-            aria-label="Toggle menu"
-          >
-            <span className="text-xl">☰</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Sidebar */}
-      <div className={`
-        ${sidebarOpen ? 'block' : 'hidden'} lg:block
-        w-full lg:w-64 bg-zinc-900 border-b lg:border-r border-zinc-800 flex flex-col lg:h-screen
-      `}>
-        {/* Desktop Header */}
-        <div className="hidden lg:block p-6 border-b border-zinc-800">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 bg-white rounded-2xl flex items-center justify-center">
-              <span className="text-zinc-900 font-bold text-sm tracking-[-0.5px]">HGU</span>
-            </div>
-            <div>
-              <div className="font-semibold text-lg tracking-tight">DevOps Hub</div>
-              <div className="text-[10px] text-zinc-500 -mt-0.5">Handong University</div>
-            </div>
+              <div className="px-2.5 pb-2 pt-1.5">
+                <div className="text-13 font-medium text-neutral-100">{user?.username || 'Signed in'}</div>
+                <div className="text-2xs text-neutral-500">via GitHub</div>
+              </div>
+              <MenuSeparator />
+              <MenuItem onClick={() => navigate('/dashboard')}>Dashboard</MenuItem>
+              <MenuItem onClick={() => navigate('/settings')}>Account Settings</MenuItem>
+              <MenuSeparator />
+              {onLogout && (
+                <MenuItem onClick={onLogout} icon={<Icon.Logout size={14} />}>Log Out</MenuItem>
+              )}
+            </Menu>
           </div>
         </div>
 
-        <div className="p-3 flex-1 overflow-auto">
-          {navItems.map((item) => {
-            const isActive = location.pathname === item.path || 
-                            (item.path === '/dashboard' && location.pathname === '/');
+        {/* Tab row */}
+        <nav className="scrollbar-hide mx-auto flex max-w-6xl overflow-x-auto px-1 sm:px-3" aria-label="Main">
+          {tabs.map((t) => {
+            const active = t.match(pathname);
             return (
-              <button
-                key={item.path}
-                onClick={() => navigate(item.path)}
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium mb-1 transition-all
-                  ${isActive 
-                    ? 'bg-zinc-800 text-white' 
-                    : 'text-zinc-400 hover:text-white hover:bg-zinc-900'}`}
+              <Link
+                key={t.path}
+                to={t.path}
+                className={cx(
+                  'relative whitespace-nowrap px-3 pb-3 pt-1.5 text-13 transition-colors',
+                  active ? 'text-white' : 'text-neutral-400 hover:text-neutral-100',
+                )}
               >
-                <span className="text-lg">{item.icon}</span>
-                {item.label}
-              </button>
+                {t.label}
+                {active && <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-full bg-white" />}
+              </Link>
             );
           })}
-        </div>
+        </nav>
+      </header>
 
-        <div className="hidden lg:block p-4 border-t border-zinc-800">
-          {onLogout && (
-            <button
-              onClick={onLogout}
-              className="w-full text-left px-4 py-2 text-sm text-red-400 hover:text-red-300 hover:bg-zinc-800 rounded-xl transition flex items-center gap-2"
-            >
-              <span>⎋</span>
-              <span>Logout</span>
-            </button>
-          )}
-          <div className="mt-3 text-[10px] text-zinc-500 px-4">
-            Team 8 • Software Engineering
-          </div>
-        </div>
-      </div>
-
-      {/* Main Content - constrained height on desktop so only this side scrolls, sidebar stays full h-screen */}
-      <div className="flex-1 flex flex-col min-w-0 lg:h-screen">
-        <main className="flex-1 p-4 md:p-6 lg:p-8 overflow-auto">
-          {children}
-        </main>
-      </div>
+      <main className="pb-24">{children}</main>
     </div>
   );
 }

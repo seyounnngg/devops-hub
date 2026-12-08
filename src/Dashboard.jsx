@@ -1,417 +1,308 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { getDeployments, stopDeployment, restartDeployment, deleteDeployment, apkDownloadUrl, aabDownloadUrl } from "./api";
+import { getDeployments, stopDeployment, restartDeployment, deleteDeployment } from "./api";
+import {
+    Button, Container, EmptyState, Icon, Menu, MenuItem, MenuSeparator, Skeleton, StatusBadge,
+    cx, deploymentUrl, isWeb, relativeTime, stripProtocol, useConfirm,
+} from "./components/ui";
+
+/** Deterministic gradient per project so each card has a recognizable mark. */
+function ProjectAvatar({ name, size = 32 }) {
+    let h = 0;
+    for (const c of name || '') h = (h * 31 + c.charCodeAt(0)) % 360;
+    return (
+        <div
+            className="flex shrink-0 items-center justify-center rounded-full text-xs font-semibold uppercase text-white/90 ring-1 ring-white/10"
+            style={{
+                width: size,
+                height: size,
+                background: `linear-gradient(135deg, hsl(${h} 70% 45%), hsl(${(h + 50) % 360} 70% 30%))`,
+            }}
+        >
+            {(name || '?').charAt(0)}
+        </div>
+    );
+}
+
+function openProject(navigate, deployment) {
+    localStorage.setItem('currentProject', deployment.project_name);
+    navigate('/detail');
+}
+
+const FILTERS = [
+    { label: 'All', value: 'all' },
+    { label: 'Ready', value: 'ready' },
+    { label: 'Building', value: 'building' },
+    { label: 'Error', value: 'failed' },
+    { label: 'Stopped', value: 'stopped' },
+];
+
+function matchesFilter(d, filter) {
+    if (filter === 'all') return true;
+    if (filter === 'ready') return d.status === 'running' || d.status === 'completed';
+    if (filter === 'building') return d.status === 'building' || d.status === 'pending';
+    return d.status === filter;
+}
 
 function Dashboard() {
     const navigate = useNavigate();
+    const confirm = useConfirm();
     const [deployments, setDeployments] = useState([]);
-    const [activeFilter, setActiveFilter] = useState('all');
+    const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState('');
+    const [query, setQuery] = useState('');
+    const [filter, setFilter] = useState('all');
+    const [busyId, setBusyId] = useState(null);
 
-    async function loadDeployments() {
-        try {
-            const data = await getDeployments();
-            setDeployments(data);
-        } catch (error) {
-            console.error(error);
-        }
+    function loadDeployments() {
+        return getDeployments()
+            .then((data) => {
+                setDeployments(Array.isArray(data) ? data.filter(isWeb) : []);
+                setLoadError('');
+            })
+            .catch((error) => {
+                console.error(error);
+                setLoadError(error.message || 'Failed to load projects.');
+            })
+            .finally(() => setLoading(false));
     }
-
-    const getServiceLabel = (serviceType) => {
-        const t = (serviceType || 'web').toLowerCase();
-        if (t === 'apk') return 'APK';
-        return 'Web';
-    };
-
-    const getServiceType = (serviceType) => (serviceType || 'web').toLowerCase();
-
-    // Premium time formatter for "deployed X ago"
-    function formatRelativeTime(dateString) {
-        if (!dateString) return '';
-        const date = new Date(dateString);
-        const now = new Date();
-        const diffMs = now.getTime() - date.getTime();
-        const diffMins = Math.floor(diffMs / 60000);
-        if (diffMins < 1) return 'Just now';
-        if (diffMins < 60) return `${diffMins}m ago`;
-        const diffHours = Math.floor(diffMins / 60);
-        if (diffHours < 24) return `${diffHours}h ago`;
-        const diffDays = Math.floor(diffHours / 24);
-        return `${diffDays}d ago`;
-    }
-
-    // Service visual configuration for distinct yet cohesive cards
-    const SERVICE_CONFIG = {
-        web: { label: 'Web', color: 'sky', icon: '◆' },
-        apk: { label: 'APK', color: 'violet', icon: '◆' },
-    };
-
-    // Color the summary card dots according to what the metric represents
-    function getSummaryDotColor(label) {
-        const l = (label || '').toLowerCase();
-        if (l.includes('failed')) return 'bg-red-400';
-        if (l.includes('running') || l.includes('active')) return 'bg-emerald-400';
-        if (l.includes('completed') || l.includes('successful')) return 'bg-emerald-400';
-        if (l.includes('in progress')) return 'bg-amber-400';
-        // Total / everything else → neutral
-        return 'bg-zinc-400';
-    }
-
-    async function handleStop(id) {
-        await stopDeployment(id);
-        loadDeployments();
-    }
-
-    async function handleDelete(id) {
-        if (!confirm("Delete this deployment?")) return;
-        try {
-            await deleteDeployment(id);
-        } catch (e) {
-            // e.g. 409 while a redeploy/rollback of this project is running — not deleted.
-            console.error(e);
-            alert(`Not deleted: ${e.message || 'Delete failed.'}`);
-        }
-        loadDeployments();
-    }
-
-    async function handleRestart(id) {
-        await restartDeployment(id);
-        loadDeployments();
-    }
-
-    const filterOptions = [
-        { label: 'All', value: 'all' },
-        { label: 'Web Services', value: 'web' },
-        { label: 'APK Builds', value: 'apk' },
-    ];
 
     useEffect(() => {
-        loadDeployments();
+        getDeployments()
+            .then((data) => setDeployments(Array.isArray(data) ? data.filter(isWeb) : []))
+            .catch((error) => setLoadError(error.message || 'Failed to load projects.'))
+            .finally(() => setLoading(false));
     }, []);
 
-    const filteredDeployments = activeFilter === 'all'
-        ? deployments
-        : deployments.filter(d => d.service_type === activeFilter);
+    // Keep cards fresh while anything is still building.
+    useEffect(() => {
+        if (!deployments.some(d => d.status === 'building' || d.status === 'pending')) return;
+        const t = setInterval(loadDeployments, 5000);
+        return () => clearInterval(t);
+    }, [deployments]);
 
-    const getSummaryCards = (filter, items) => {
-        const total = items.length;
-        const running = items.filter(d => d.status === 'running').length;
-        const failed = items.filter(d => d.status === 'failed').length;
-        const completed = items.filter(d => d.status === 'completed').length;
-
-        if (filter === 'web') {
-            return [
-                { label: "Total Web Deployments", value: total },
-                { label: "Running Services", value: running },
-                { label: "Failed", value: failed },
-                { label: "Completed", value: completed },
-            ];
+    async function runAction(id, fn) {
+        setBusyId(id);
+        try {
+            await fn();
+        } catch (e) {
+            console.error(e);
+            await confirm({ title: 'Action failed', description: e.message || 'Something went wrong.', confirmLabel: 'OK', hideCancel: true });
+        } finally {
+            setBusyId(null);
+            loadDeployments();
         }
-        if (filter === 'apk') {
-            return [
-                { label: "Total APK Builds", value: total },
-                { label: "Successful", value: completed },
-                { label: "Failed", value: failed },
-                { label: "In Progress", value: running },
-            ];
-        }
-        return [
-            { label: "Total Deployments", value: total },
-            { label: "Running", value: running },
-            { label: "Failed", value: failed },
-            { label: "Completed", value: completed },
-        ];
-    };
+    }
 
-    const summaryCards = getSummaryCards(activeFilter, filteredDeployments);
+    async function handleDelete(d) {
+        const ok = await confirm({
+            title: `Delete ${d.project_name}?`,
+            description: 'The running container, its subdomain and its deployment history will be removed. This cannot be undone.',
+            confirmLabel: 'Delete',
+            tone: 'danger',
+        });
+        if (!ok) return;
+        runAction(d.id, () => deleteDeployment(d.id));
+    }
+
+    const filtered = useMemo(() => {
+        const q = query.trim().toLowerCase();
+        return deployments
+            .filter(d => matchesFilter(d, filter))
+            .filter(d => !q
+                || d.project_name?.toLowerCase().includes(q)
+                || d.repository_name?.toLowerCase().includes(q));
+    }, [deployments, filter, query]);
+
+    const counts = useMemo(() => Object.fromEntries(
+        FILTERS.map(f => [f.value, deployments.filter(d => matchesFilter(d, f.value)).length])
+    ), [deployments]);
 
     return (
-        <div className="max-w-7xl mx-auto">
-            {/* Header */}
-            <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-8">
-                <div>
-                    <div className="uppercase tracking-[3px] text-[10px] font-semibold text-zinc-500 mb-1">
-                        DEVOPS HUB
-                    </div>
-                    <h1 className="text-4xl font-semibold tracking-[-1.5px] text-white">
-                        {activeFilter === 'all' ? 'Dashboard' : filterOptions.find(f => f.value === activeFilter)?.label}
-                    </h1>
-                    <p className="text-zinc-400 mt-2 text-[15px]">
-                        {activeFilter === 'all'
-                            ? 'All deployments across your projects'
-                            : `Your ${activeFilter} deployments`}
-                    </p>
+        <Container className="pt-8">
+            {/* Toolbar */}
+            <div className="mb-6 flex flex-col gap-3 sm:flex-row sm:items-center">
+                <div className="relative flex-1">
+                    <Icon.Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+                    <input
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder="Search projects..."
+                        className="input h-10 pl-9"
+                        aria-label="Search projects"
+                    />
                 </div>
-                <button
-                    onClick={() => navigate("/create")}
-                    className="px-6 py-3 bg-white text-black rounded-2xl font-semibold text-sm hover:bg-zinc-100 active:bg-zinc-200 transition flex items-center gap-2 shadow-sm"
-                >
-                    <span>+</span> New Deployment
-                </button>
-            </div>
-
-            {/* Filter Tabs - Professional segmented control (horizontal scroll on mobile) */}
-            <div className="mb-8">
-                <div className="overflow-x-auto scrollbar-hide -mx-1 px-1 lg:overflow-visible lg:mx-0 lg:px-0">
-                    <div className="inline-flex bg-zinc-900/80 border border-zinc-800 rounded-2xl p-1 min-w-max lg:min-w-0">
-                        {filterOptions.map(option => {
-                        const isActive = activeFilter === option.value;
-                        const count = option.value === 'all'
-                            ? deployments.length
-                            : deployments.filter(d => d.service_type === option.value).length;
-                        return (
-                            <button
-                                key={option.value}
-                                onClick={() => setActiveFilter(option.value)}
-                                className={`px-5 py-2 text-sm font-medium rounded-[14px] transition-all flex items-center gap-2 ${
-                                    isActive
-                                        ? 'bg-white text-black shadow'
-                                        : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60'
-                                }`}
-                            >
-                                {option.label}
-                                <span className={`text-[10px] px-1.5 py-px rounded font-mono ${isActive ? 'bg-black/10 text-black/60' : 'bg-zinc-800 text-zinc-500'}`}>
-                                    {count}
-                                </span>
-                            </button>
-                        );
-                    })}
-                    </div>
-                </div>
-            </div>
-
-            {/* Summary Cards - Elevated, filter-aware design */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-10">
-                {summaryCards.map((card, index) => {
-                    const dotColor = getSummaryDotColor(card.label);
-
-                    return (
-                        <div
-                            key={index}
-                            className="group bg-zinc-900 border border-zinc-800 hover:border-zinc-700 rounded-3xl p-6 transition-all hover:-translate-y-px"
+                <div className="scrollbar-hide flex h-10 items-center gap-0.5 overflow-x-auto rounded-md border border-line-strong bg-bg p-1">
+                    {FILTERS.map(f => (
+                        <button
+                            key={f.value}
+                            onClick={() => setFilter(f.value)}
+                            className={cx(
+                                'flex h-full items-center gap-1.5 whitespace-nowrap rounded px-2.5 text-13 transition-colors',
+                                filter === f.value ? 'bg-white/[0.08] text-white' : 'text-neutral-400 hover:text-neutral-100',
+                            )}
                         >
-                            <div className="flex items-center gap-2 mb-3">
-                                <div className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
-                                <div className="text-[10px] font-semibold tracking-[1.5px] text-zinc-500 uppercase">
-                                    {card.label}
+                            {f.label}
+                            <span className={cx('font-mono text-2xs tabular-nums', filter === f.value ? 'text-neutral-400' : 'text-neutral-600')}>
+                                {counts[f.value]}
+                            </span>
+                        </button>
+                    ))}
+                </div>
+            </div>
+
+            {loadError && (
+                <div className="mb-6 flex items-center justify-between gap-3 rounded-lg border border-red-500/25 bg-red-500/[0.06] px-4 py-3 text-13 text-red-200">
+                    <span>{loadError}</span>
+                    <Button size="xs" variant="ghost" onClick={loadDeployments}>Retry</Button>
+                </div>
+            )}
+
+            {loading ? (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {[0, 1, 2].map(i => (
+                        <div key={i} className="rounded-lg border border-line bg-bg-raised p-5">
+                            <div className="flex items-center gap-3">
+                                <Skeleton className="h-8 w-8 rounded-full" />
+                                <div className="flex-1 space-y-2">
+                                    <Skeleton className="h-3.5 w-32" />
+                                    <Skeleton className="h-3 w-44" />
                                 </div>
                             </div>
-                            <div className="text-5xl font-semibold tracking-[-2px] text-white tabular-nums">
-                                {card.value}
-                            </div>
+                            <Skeleton className="mt-6 h-6 w-40 rounded-full" />
+                            <Skeleton className="mt-4 h-3 w-56" />
                         </div>
-                    );
-                })}
-            </div>
-
-            {/* Deployments Grid - Completely redesigned card anatomy */}
-            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                {filteredDeployments.length === 0 ? (
-                    <div className="col-span-full flex flex-col items-center justify-center py-16 text-center border border-zinc-800 rounded-3xl bg-zinc-900/40">
-                        <div className="w-10 h-10 rounded-2xl bg-zinc-800 flex items-center justify-center mb-5">
-                            <span className="text-zinc-400 text-xl">∅</span>
-                        </div>
-                        <h3 className="text-xl font-semibold tracking-tight mb-2">
-                            {activeFilter === 'all' ? 'No deployments yet' : `No ${activeFilter} deployments`}
-                        </h3>
-                        <p className="text-zinc-400 max-w-sm text-[15px]">
-                            {activeFilter === 'all'
-                                ? "Click the '+ New Deployment' button in the header to get started."
-                                : "Switch filters or use the '+ New Deployment' button above."}
-                        </p>
-                    </div>
-                ) : (
-                    filteredDeployments.map((deployment) => {
-                        const t = getServiceType(deployment.service_type);
-                        const config = SERVICE_CONFIG[t] || SERVICE_CONFIG.web;
-
-                        // Always show using project name as subdomain (demo visual cleanliness)
-                        const getDemoDisplayUrl = (dep) => {
-                            if (!dep) return null;
-
-                            const name = (dep.project_name || 'project')
-                                .toLowerCase()
-                                .replace(/[^a-z0-9]/g, '-')
-                                .replace(/-+/g, '-')
-                                .replace(/^-|-$/g, '');
-
-                            return `https://${name}.hgu.app`;
-                        };
-
-                        let primaryInfo = '';
-                        const demoUrl = getDemoDisplayUrl(deployment);
-                        if (t === 'web') primaryInfo = demoUrl;
-                        else if (t === 'apk') primaryInfo = deployment.apk_url ? 'APK ready for download' : 'Build in progress';
-
-                        const isFailed = deployment.status === 'failed';
-                        const isRunning = deployment.status === 'running' || deployment.status === 'completed';
-
+                    ))}
+                </div>
+            ) : deployments.length === 0 ? (
+                <EmptyState
+                    icon={<Icon.Globe size={18} />}
+                    title="Deploy your first project"
+                    description="Import a GitHub repository and get a live URL on hgu.app in a couple of minutes."
+                    action={
+                        <Button variant="primary" size="md" onClick={() => navigate('/create')}>
+                            <Icon.Github size={15} />
+                            Import Git Repository
+                        </Button>
+                    }
+                />
+            ) : filtered.length === 0 ? (
+                <EmptyState
+                    icon={<Icon.Search size={18} />}
+                    title="No matching projects"
+                    description="Try a different search term or filter."
+                    action={<Button onClick={() => { setQuery(''); setFilter('all'); }}>Clear filters</Button>}
+                />
+            ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                    {filtered.map((d) => {
+                        const url = d.custom_domain ? `https://${d.custom_domain}` : deploymentUrl(d);
+                        const live = d.status === 'running' || d.status === 'completed';
+                        const busy = busyId === d.id;
                         return (
                             <div
-                                key={deployment.id}
-                                onClick={() => {
-                                    localStorage.setItem('currentProject', deployment.project_name);
-                                    navigate('/detail');
-                                }}
-                                className="group bg-zinc-900 border border-zinc-800 hover:border-zinc-700 rounded-3xl overflow-hidden cursor-pointer transition-all flex flex-col hover:shadow-xl hover:shadow-black/20"
+                                key={d.id}
+                                role="link"
+                                tabIndex={0}
+                                onClick={() => openProject(navigate, d)}
+                                onKeyDown={(e) => { if (e.key === 'Enter') openProject(navigate, d); }}
+                                className={cx(
+                                    'group relative flex cursor-pointer flex-col rounded-lg border border-line bg-bg-raised p-5 transition-[border-color,background-color] duration-150',
+                                    'hover:border-line-strong hover:bg-bg-subtle',
+                                    busy && 'pointer-events-none opacity-60',
+                                )}
                             >
-                                {/* Card Header */}
-                                <div className="px-6 pt-6 pb-4">
-                                    <div className="flex items-center justify-between">
-                                        {/* Service Type Pill - static Tailwind classes */}
-                                        {t === 'web' && (
-                                            <div className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-sky-500/10 text-sky-400 tracking-wide">
-                                                <span className="opacity-75">{config.icon}</span>
-                                                {config.label}
-                                            </div>
-                                        )}
-                                        {t === 'apk' && (
-                                            <div className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-violet-500/10 text-violet-400 tracking-wide">
-                                                <span className="opacity-75">{config.icon}</span>
-                                                {config.label}
-                                            </div>
-                                        )}
-                                        {t !== 'web' && t !== 'apk' && (
-                                            <div className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-zinc-800 text-zinc-400 tracking-wide">
-                                                {getServiceLabel(deployment.service_type)}
-                                            </div>
-                                        )}
-
-                                        {/* Status Badge - static classes */}
-                                        {isFailed && (
-                                            <div className="inline-flex items-center gap-2 text-xs font-semibold px-3 py-1 rounded-full bg-red-500/10 text-red-400">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-red-500" />
-                                                {deployment.status}
-                                            </div>
-                                        )}
-                                        {isRunning && (
-                                            <div className="inline-flex items-center gap-2 text-xs font-semibold px-3 py-1 rounded-full bg-emerald-500/10 text-emerald-400">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                                                {deployment.status}
-                                            </div>
-                                        )}
-                                        {!isFailed && !isRunning && (
-                                            <div className="inline-flex items-center gap-2 text-xs font-semibold px-3 py-1 rounded-full bg-amber-500/10 text-amber-400">
-                                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                                                {deployment.status}
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {/* Title Block */}
-                                    <div className="mt-5">
-                                        <div className="font-semibold text-[21px] leading-none tracking-[-0.8px] text-white group-hover:text-white transition">
-                                            {deployment.project_name}
-                                        </div>
-                                        <div className="mt-2 text-sm text-zinc-500 font-mono tracking-tight">
-                                            {deployment.repository_name || '—'}
+                                <div className="flex items-start justify-between gap-3">
+                                    <div className="flex min-w-0 items-center gap-3">
+                                        <ProjectAvatar name={d.project_name} />
+                                        <div className="min-w-0">
+                                            <div className="truncate text-sm font-semibold text-neutral-100">{d.project_name}</div>
+                                            {live ? (
+                                                <a
+                                                    href={url}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    onClick={(e) => e.stopPropagation()}
+                                                    className="block truncate text-13 text-neutral-400 hover:text-neutral-100 hover:underline hover:underline-offset-2"
+                                                >
+                                                    {stripProtocol(url)}
+                                                </a>
+                                            ) : (
+                                                <div className="truncate text-13 text-neutral-500">{stripProtocol(url)}</div>
+                                            )}
                                         </div>
                                     </div>
 
-                                    {/* Primary Info Row */}
-                                    {primaryInfo && (
-                                        <div className="mt-4 text-[13px] text-zinc-400 truncate pr-2">
-                                            {primaryInfo}
-                                        </div>
-                                    )}
-
-                                    {/* Timestamp */}
-                                    {deployment.created_at && (
-                                        <div className="mt-3 text-[11px] text-zinc-500 font-medium">
-                                            Deployed {formatRelativeTime(deployment.created_at)}
-                                        </div>
-                                    )}
+                                    <Menu
+                                        trigger={({ toggle, open }) => (
+                                            <button
+                                                type="button"
+                                                onClick={toggle}
+                                                aria-label="Project actions"
+                                                className={cx(
+                                                    '-mr-1.5 -mt-1 flex h-8 w-8 items-center justify-center rounded-md text-neutral-500 transition hover:bg-white/[0.06] hover:text-neutral-100',
+                                                    open && 'bg-white/[0.06] text-neutral-100',
+                                                )}
+                                            >
+                                                {busy ? <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-neutral-600 border-t-neutral-200" /> : <Icon.Dots size={16} />}
+                                            </button>
+                                        )}
+                                    >
+                                        {live && (
+                                            <MenuItem icon={<Icon.External size={14} />} onClick={() => window.open(url, '_blank', 'noopener')}>
+                                                Visit
+                                            </MenuItem>
+                                        )}
+                                        <MenuItem icon={<Icon.Terminal size={14} />} onClick={() => openProject(navigate, d)}>
+                                            View Logs
+                                        </MenuItem>
+                                        {d.status === 'running' && (
+                                            <MenuItem icon={<Icon.Stop size={14} />} onClick={() => runAction(d.id, () => stopDeployment(d.id))}>
+                                                Stop
+                                            </MenuItem>
+                                        )}
+                                        {d.status === 'stopped' && (
+                                            <MenuItem icon={<Icon.Play size={14} />} onClick={() => runAction(d.id, () => restartDeployment(d.id))}>
+                                                Start
+                                            </MenuItem>
+                                        )}
+                                        <MenuSeparator />
+                                        <MenuItem tone="danger" icon={<Icon.Trash size={14} />} onClick={() => handleDelete(d)}>
+                                            Delete Project
+                                        </MenuItem>
+                                    </Menu>
                                 </div>
 
-                                {/* Actions Footer - Distinct visual section */}
-                                <div className="mt-auto border-t border-zinc-800 bg-zinc-950/70 px-4 py-3.5 flex flex-wrap gap-2">
-                                    <button
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            localStorage.setItem('currentProject', deployment.project_name);
-                                            navigate('/detail');
-                                        }}
-                                        className="flex-1 min-w-[92px] py-2 text-sm font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl transition"
-                                    >
-                                        View Logs
-                                    </button>
+                                {d.repository_name && (
+                                    <div className="mt-5">
+                                        <span className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line-strong bg-bg px-2.5 py-1 text-13 font-medium text-neutral-300">
+                                            <Icon.Github size={13} />
+                                            <span className="truncate">{d.repository_name}</span>
+                                        </span>
+                                    </div>
+                                )}
 
-                                    {/* APK / AAB Download */}
-                                    {t === 'apk' && deployment.apk_url && (
-                                        <a
-                                            href={apkDownloadUrl(deployment.id)}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            onClick={(e) => e.stopPropagation()}
-                                            className="flex-1 min-w-[92px] py-2 text-sm font-medium bg-emerald-600 hover:bg-emerald-500 text-white text-center rounded-xl transition"
-                                        >
-                                            Download APK
-                                        </a>
-                                    )}
-                                    {t === 'apk' && deployment.aab_url && (
-                                        <a
-                                            href={aabDownloadUrl(deployment.id)}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            onClick={(e) => e.stopPropagation()}
-                                            className="flex-1 min-w-[92px] py-2 text-sm font-medium bg-violet-600 hover:bg-violet-500 text-white text-center rounded-xl transition"
-                                        >
-                                            Download AAB
-                                        </a>
-                                    )}
-
-                                    {/* Web-specific controls */}
-                                    {t === 'web' && deployment.status !== 'failed' && (
-                                        deployment.status === 'running' ? (
-                                            <button
-                                                onClick={(e) => { e.stopPropagation(); handleStop(deployment.id); }}
-                                                className="flex-1 min-w-[92px] py-2 text-sm font-medium bg-yellow-500/10 hover:bg-yellow-500/15 text-yellow-400 rounded-xl transition"
-                                            >
-                                                Stop
-                                            </button>
-                                        ) : (
-                                            <button
-                                                onClick={(e) => { e.stopPropagation(); handleRestart(deployment.id); }}
-                                                className="flex-1 min-w-[92px] py-2 text-sm font-medium bg-emerald-500/10 hover:bg-emerald-500/15 text-emerald-400 rounded-xl transition"
-                                            >
-                                                Restart
-                                            </button>
-                                        )
-                                    )}
-
-                                    {/* Failed state Retry */}
-                                    {isFailed && (
-                                        <button
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                localStorage.setItem('currentProject', deployment.project_name);
-                                                navigate('/create');
-                                            }}
-                                            className="flex-1 min-w-[92px] py-2 text-sm font-medium bg-amber-500/10 hover:bg-amber-500/15 text-amber-400 rounded-xl transition"
-                                        >
-                                            Retry
-                                        </button>
-                                    )}
-
-                                    {/* Delete - always available, subtle destructive */}
-                                    <button
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            if (confirm(`Delete ${deployment.project_name}?`)) {
-                                                handleDelete(deployment.id);
-                                            }
-                                        }}
-                                        className="px-4 py-2 text-sm font-medium bg-red-500/10 hover:bg-red-500/15 text-red-400 rounded-xl transition"
-                                        aria-label="Delete deployment"
-                                    >
-                                        Delete
-                                    </button>
+                                <div className="mt-auto pt-4">
+                                    <div className="flex items-center justify-between gap-3">
+                                        <div className="flex min-w-0 items-center gap-1.5 text-13 text-neutral-500">
+                                            <span className="shrink-0">{relativeTime(d.created_at)}</span>
+                                            {d.branch && (
+                                                <>
+                                                    <span className="text-neutral-700">on</span>
+                                                    <Icon.Branch size={13} className="text-neutral-500" />
+                                                    <span className="truncate font-mono text-xs text-neutral-400">{d.branch}</span>
+                                                </>
+                                            )}
+                                        </div>
+                                        <StatusBadge status={d.status} className="shrink-0 text-xs" />
+                                    </div>
                                 </div>
                             </div>
                         );
-                    })
-                )}
-            </div>
-        </div>
+                    })}
+                </div>
+            )}
+        </Container>
     );
 }
 

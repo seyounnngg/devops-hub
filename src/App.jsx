@@ -1,133 +1,180 @@
-import { useState, useEffect } from 'react';
-import {
-    BrowserRouter,
-    Routes,
-    Route
-} from "react-router-dom";
+import { useState, useEffect, useRef } from 'react';
+import { BrowserRouter, Routes, Route } from "react-router-dom";
 
-import Layout from "./components/Layout";
+import Layout, { LogoMark } from "./components/Layout";
+import { Button, ConfirmProvider, Icon, Spinner } from "./components/ui";
 import Dashboard from "./Dashboard";
 import CreateProject from "./CreateProject";
 import Progress from "./Progress";
 import DeploymentDetail from "./DeploymentDetail";
+import Activity from "./Activity";
+import Settings from "./Settings";
 import { setSessionInvalidatedHandler, getMe, logout, githubLoginUrl, githubLogoutUrl } from "./api";
 
-// New pages for the updated sidebar
-import Activity from "./Activity";
-import Services from "./Services";
-import Settings from "./Settings";
-
-// Simple professional login landing (enforces login-first for Plan B per-user isolation)
+// Login-first landing (per-user isolation: nothing is visible until signed in)
 function LoginLanding() {
-    const handleGitHubLogin = () => {
-        window.location.href = githubLoginUrl();
-    };
+    const [redirecting, setRedirecting] = useState(false);
 
     return (
-        <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-6">
-            <div className="max-w-md w-full text-center">
-                <div className="inline-flex items-center gap-3 mb-8">
-                    <div className="w-12 h-12 bg-white rounded-2xl flex items-center justify-center">
-                        <span className="text-zinc-900 font-bold text-lg tracking-[-0.5px]">HGU</span>
-                    </div>
-                    <div className="text-left">
-                        <div className="font-semibold text-3xl tracking-tighter">DevOps Hub</div>
-                        <div className="text-xs text-zinc-500 -mt-1">Handong University</div>
-                    </div>
+        <div className="relative flex min-h-screen flex-col bg-bg text-neutral-200">
+            {/* Subtle grid + glow backdrop */}
+            <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 opacity-[0.35]"
+                style={{
+                    backgroundImage:
+                        'linear-gradient(to right, rgba(255,255,255,0.05) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.05) 1px, transparent 1px)',
+                    backgroundSize: '56px 56px',
+                    maskImage: 'radial-gradient(ellipse 60% 50% at 50% 40%, black 30%, transparent 75%)',
+                    WebkitMaskImage: 'radial-gradient(ellipse 60% 50% at 50% 40%, black 30%, transparent 75%)',
+                }}
+            />
+            <div aria-hidden="true" className="pointer-events-none absolute left-1/2 top-[30%] h-[320px] w-[620px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-blue-500/10 blur-[110px]" />
+
+            <header className="relative z-10 mx-auto flex h-16 w-full max-w-6xl items-center px-6">
+                <div className="flex items-center gap-2.5">
+                    <LogoMark />
+                    <span className="text-sm font-semibold tracking-tight text-white">DevOps Hub</span>
                 </div>
+            </header>
 
-                <h1 className="text-4xl font-semibold tracking-tighter mb-3">
-                    Deploy your projects.<br />Privately.
-                </h1>
-                <p className="text-zinc-400 mb-8">
-                    Sign in with GitHub to manage your own Web and APK deployments.
-                    Your data is isolated — only you can see and control what you deploy.
-                </p>
+            <main className="relative z-10 flex flex-1 items-center justify-center px-6 pb-24">
+                <div className="w-full max-w-[400px]">
+                    <div className="mb-8 text-center">
+                        <h1 className="text-[32px] font-semibold leading-[1.1] tracking-[-0.035em] text-white">
+                            Log in to DevOps Hub
+                        </h1>
+                        <p className="mt-3 text-[15px] leading-relaxed text-neutral-400">
+                            Push to GitHub, get a live URL on <span className="font-mono text-[13px] text-neutral-200">*.hgu.app</span>.
+                        </p>
+                    </div>
 
-                <button
-                    onClick={handleGitHubLogin}
-                    className="w-full flex items-center justify-center gap-3 px-6 py-4 bg-white text-black rounded-2xl font-semibold text-lg hover:bg-zinc-200 active:scale-[0.985] transition shadow-sm"
-                >
-                    <span>Sign in with GitHub</span>
-                    <span className="text-xl">→</span>
-                </button>
+                    <Button
+                        variant="primary"
+                        size="lg"
+                        loading={redirecting}
+                        onClick={() => { setRedirecting(true); window.location.href = githubLoginUrl(); }}
+                        className="h-11 w-full justify-center text-[15px]"
+                    >
+                        {!redirecting && <Icon.Github size={18} />}
+                        Continue with GitHub
+                    </Button>
 
-                <p className="mt-6 text-xs text-zinc-500">
-                    We only request repo read access so we can clone your private repositories during builds.
-                </p>
-            </div>
+                    <ul className="mt-8 space-y-2.5 border-t border-line pt-6 text-13 text-neutral-400">
+                        {[
+                            'Automatic HTTPS on your own subdomain',
+                            'Redeploy on every push, roll back in one click',
+                            'Isolated per account — only you see your projects',
+                        ].map((t) => (
+                            <li key={t} className="flex items-start gap-2.5">
+                                <Icon.Check size={15} className="mt-0.5 text-neutral-500" />
+                                {t}
+                            </li>
+                        ))}
+                    </ul>
+
+                    <p className="mt-8 text-center text-2xs leading-relaxed text-neutral-600">
+                        We request repository read access only to clone your code during builds.
+                    </p>
+                </div>
+            </main>
+
+            <footer className="relative z-10 border-t border-line">
+                <div className="mx-auto flex h-12 max-w-6xl items-center justify-between px-6 text-2xs text-neutral-600">
+                    <span>Handong Global University</span>
+                    <span>Team 8 · Software Engineering</span>
+                </div>
+            </footer>
         </div>
     );
 }
 
 function AppContent() {
-    const [isAuthed, setIsAuthed] = useState(false);
+    const [user, setUser] = useState(null);
     const [checking, setChecking] = useState(true);
     const [showSessionExpiredModal, setShowSessionExpiredModal] = useState(false);
+    // Only a session that was valid and then got revoked shows the "session ended" dialog;
+    // the initial /me 401 of a logged-out visitor must just show the login page.
+    const wasAuthed = useRef(false);
 
     useEffect(() => {
-        // Session lives in an httpOnly cookie now — ask the backend whether we're logged in
-        // instead of reading anything from the URL or localStorage.
+        // Session lives in an httpOnly cookie — ask the backend whether we're logged in.
         getMe()
-            .then(() => setIsAuthed(true))
-            .catch(() => setIsAuthed(false))
+            .then((me) => { wasAuthed.current = true; setUser(me || {}); })
+            .catch(() => setUser(null))
             .finally(() => setChecking(false));
 
         setSessionInvalidatedHandler(() => {
-            setIsAuthed(false);
+            if (!wasAuthed.current) return;
+            wasAuthed.current = false;
+            setUser(null);
             setShowSessionExpiredModal(true);
         });
     }, []);
 
     const handleLogout = async () => {
         await logout();
-        setIsAuthed(false);
+        setUser(null);
         window.location.href = githubLogoutUrl();
     };
 
     if (checking) {
-        return <div className="min-h-screen bg-zinc-950" />;
+        return (
+            <div className="flex min-h-screen items-center justify-center bg-bg text-neutral-600">
+                <Spinner size={20} />
+            </div>
+        );
     }
 
-    if (!isAuthed) {
+    if (!user && !showSessionExpiredModal) {
         return <LoginLanding />;
     }
 
-    // Authenticated: show full app (Layout + routes)
     return (
         <BrowserRouter>
-            <Layout onLogout={handleLogout}>
-                <Routes>
-                    <Route path="/" element={<Dashboard />} />
-                    <Route path="/dashboard" element={<Dashboard />} />
-                    <Route path="/create" element={<CreateProject />} />
-                    <Route path="/progress" element={<Progress />} />
-                    <Route path="/detail" element={<DeploymentDetail />} />
-                    {/* New routes */}
-                    <Route path="/activity" element={<Activity />} />
-                    <Route path="/services" element={<Services />} />
-                    <Route path="/settings" element={<Settings />} />
-                </Routes>
-            </Layout>
+            <ConfirmProvider>
+                {user ? (
+                    <Layout onLogout={handleLogout} user={user}>
+                        <Routes>
+                            <Route path="/" element={<Dashboard />} />
+                            <Route path="/dashboard" element={<Dashboard />} />
+                            <Route path="/create" element={<CreateProject />} />
+                            <Route path="/progress" element={<Progress />} />
+                            <Route path="/detail" element={<DeploymentDetail />} />
+                            <Route path="/activity" element={<Activity />} />
+                            <Route path="/settings" element={<Settings />} />
+                            <Route path="*" element={<Dashboard />} />
+                        </Routes>
+                    </Layout>
+                ) : (
+                    <div className="min-h-screen bg-bg" />
+                )}
+            </ConfirmProvider>
 
-            {/* Session Expired Modal (triggered when logged out from another device) */}
+            {/* Session ended from another device */}
             {showSessionExpiredModal && (
-                <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[9999] p-4">
-                    <div className="bg-zinc-900 border border-zinc-700 rounded-3xl max-w-md w-full p-8 text-center">
-                        <div className="text-5xl mb-4">🔒</div>
-                        <h2 className="text-2xl font-semibold mb-3">Logged out from another device</h2>
-                        <p className="text-zinc-400 mb-6">
-                            You have been logged out because your session was ended from another device or browser.
-                        </p>
-                        <button
-                            onClick={() => {
-                                setShowSessionExpiredModal(false);
-                                window.location.href = '/';
-                            }}
-                            className="w-full py-3 bg-white text-black rounded-2xl font-semibold hover:bg-zinc-200 transition"
-                        >
-                            Go to Login
-                        </button>
+                <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]">
+                    <div className="w-full max-w-sm animate-fade-in overflow-hidden rounded-xl border border-line-strong bg-bg-raised shadow-2xl">
+                        <div className="p-6">
+                            <div className="mb-4 flex h-9 w-9 items-center justify-center rounded-lg border border-line-strong bg-bg text-neutral-300">
+                                <Icon.Lock size={16} />
+                            </div>
+                            <h2 className="text-lg font-semibold tracking-tight text-white">Session ended</h2>
+                            <p className="mt-2 text-sm leading-relaxed text-neutral-400">
+                                You were logged out because your session was ended from another device or browser.
+                            </p>
+                        </div>
+                        <div className="flex justify-end border-t border-line bg-bg px-6 py-3">
+                            <Button
+                                variant="primary"
+                                onClick={() => {
+                                    setShowSessionExpiredModal(false);
+                                    window.location.href = '/';
+                                }}
+                            >
+                                Log in again
+                            </Button>
+                        </div>
                     </div>
                 </div>
             )}

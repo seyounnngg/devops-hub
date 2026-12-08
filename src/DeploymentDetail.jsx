@@ -1,47 +1,68 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { getLogs, getDeployments, getDeployment, deleteDeployment, apkDownloadUrl, aabDownloadUrl, updateEnvVars, updateVolumePath, addCustomDomain, removeCustomDomain, redeployProject, rollbackToBuild, getBuildHistory } from "./api";
+import {
+    getLogs, getDeployments, getDeployment, deleteDeployment, updateEnvVars, updateVolumePath,
+    addCustomDomain, removeCustomDomain, redeployProject, rollbackToBuild, getBuildHistory,
+    stopDeployment, restartDeployment,
+} from "./api";
+import {
+    Button, Container, CopyButton, EmptyState, Icon, InlineMessage, Menu, MenuItem, MenuSeparator,
+    Section, Skeleton, StatusBadge, StatusDot, Tag, cx, deploymentUrl, fullDate, relativeTime, stripProtocol, useConfirm,
+} from "./components/ui";
+import EnvVarEditor, { rowsToEnvObject } from "./components/EnvVarEditor";
+import LogViewer from "./components/LogViewer";
+
+const TABS = ['Overview', 'Deployments', 'Logs', 'Settings'];
+const TERMINAL_STATUSES = ['running', 'completed', 'failed', 'stopped'];
+
+function Field({ label, children }) {
+    return (
+        <div className="min-w-0">
+            <div className="mb-1.5 text-13 text-neutral-500">{label}</div>
+            <div className="min-w-0 text-sm text-neutral-100">{children}</div>
+        </div>
+    );
+}
 
 function DeploymentDetail() {
-
     const navigate = useNavigate();
-    const logContainerRef = useRef(null);
-    const bottomRef = useRef(null);
+    const confirm = useConfirm();
+    const [tab, setTab] = useState('Overview');
 
     const [logs, setLogs] = useState([]);
     const [deployment, setDeployment] = useState(null);
+    const [notFound, setNotFound] = useState(false);
 
     const [envVarRows, setEnvVarRows] = useState([]);
-    const [envVarsLoadedFor, setEnvVarsLoadedFor] = useState(null);
+    // Saved settings are copied into the editable fields once per deployment id — not on
+    // every poll tick, so polling doesn't overwrite whatever the user is typing.
+    const formsLoadedFor = useRef(null);
     const [savingEnvVars, setSavingEnvVars] = useState(false);
-    const [envSaveMessage, setEnvSaveMessage] = useState('');
+    const [envSaveMessage, setEnvSaveMessage] = useState(null);
 
     const [domainInput, setDomainInput] = useState('');
     const [domainBusy, setDomainBusy] = useState(false);
-    const [domainMessage, setDomainMessage] = useState('');
+    const [domainMessage, setDomainMessage] = useState(null);
 
     const [volumePathInput, setVolumePathInput] = useState('');
-    const [volumePathLoadedFor, setVolumePathLoadedFor] = useState(null);
     const [savingVolumePath, setSavingVolumePath] = useState(false);
-    const [volumeSaveMessage, setVolumeSaveMessage] = useState('');
+    const [volumeSaveMessage, setVolumeSaveMessage] = useState(null);
 
     const [builds, setBuilds] = useState([]);
     const [redeploying, setRedeploying] = useState(false);
     const [redeployMessage, setRedeployMessage] = useState('');
+    const [powerBusy, setPowerBusy] = useState(false);
     const [deleting, setDeleting] = useState(false);
     const [deleteMessage, setDeleteMessage] = useState('');
-    // Bumping this restarts the polling loop below — needed because that loop
-    // stops once the deployment reaches 'running' (nothing left to watch), but
-    // a fresh redeploy needs live progress again even though the *old*
-    // container is still reporting 'running' right up until the swap happens.
-    const [redeployNonce, setRedeployNonce] = useState(0);
+    // Bumping this restarts the polling loop: it stops once the deployment reaches a
+    // terminal status, but a fresh redeploy needs live progress again even though the
+    // *old* container keeps reporting 'running' until the swap happens.
+    const [pollNonce, setPollNonce] = useState(0);
 
     const projectName = localStorage.getItem("currentProject");
 
     useEffect(() => {
         if (!projectName) return;
-
-        const TERMINAL_STATUSES = ['running', 'completed', 'failed', 'stopped'];
         let interval = null;
 
         async function fetchData() {
@@ -51,22 +72,34 @@ function DeploymentDetail() {
 
                 const allDeps = await getDeployments();
                 const current = allDeps.find(d => d.project_name === projectName);
+                if (!current) {
+                    setNotFound(true);
+                    return;
+                }
+                let detailData = current;
+                try {
+                    detailData = await getDeployment(current.id);
+                } catch {
+                    // fall back to the list entry
+                }
+                setDeployment(detailData);
+                setNotFound(false);
 
-                if (current) {
-                    let detailData = current;
+                if (formsLoadedFor.current !== detailData.id) {
+                    formsLoadedFor.current = detailData.id;
+                    let parsed;
                     try {
-                        detailData = await getDeployment(current.id);
+                        parsed = detailData.env_vars ? JSON.parse(detailData.env_vars) : {};
                     } catch {
-                        // fall back to the list entry
+                        parsed = {};
                     }
-                    setDeployment(detailData);
+                    setEnvVarRows(Object.entries(parsed || {}).map(([key, value]) => ({ key, value })));
+                    setVolumePathInput(detailData.volume_path || '');
+                }
 
-                    // Once the deployment reaches a terminal state there's nothing new to
-                    // poll for (an APK's status won't flip back to "building").
-                    if (TERMINAL_STATUSES.includes(detailData.status) && interval) {
-                        clearInterval(interval);
-                        interval = null;
-                    }
+                if (TERMINAL_STATUSES.includes(detailData.status) && interval) {
+                    clearInterval(interval);
+                    interval = null;
                 }
             } catch (error) {
                 console.error(error);
@@ -76,103 +109,99 @@ function DeploymentDetail() {
         fetchData();
         interval = setInterval(fetchData, 3500);
         return () => { if (interval) clearInterval(interval); };
+    }, [projectName, pollNonce]);
 
-    }, [projectName, redeployNonce]);
-
-    // Reliable auto-scroll using a bottom anchor (much more stable for live logs)
+    // Refresh build history whenever the status changes (initial load + after each redeploy/rollback).
     useEffect(() => {
-        if (bottomRef.current) {
-            bottomRef.current.scrollIntoView({ behavior: 'auto', block: 'end' });
-        }
-    }, [logs.length]);
+        if (!deployment?.id) return;
+        getBuildHistory(deployment.id).then(b => setBuilds(Array.isArray(b) ? b : [])).catch(() => {});
+    }, [deployment?.id, deployment?.status]);
 
-    // Refresh build history whenever the deployment status changes (covers both the
-    // initial load and each time a redeploy/rollback finishes).
-    useEffect(() => {
-        if (!deployment?.id || deployment.service_type !== 'web') return;
-        getBuildHistory(deployment.id).then(setBuilds).catch(() => {});
-    }, [deployment?.id, deployment?.status, deployment?.service_type]);
-
-    async function handleRedeploy() {
-        if (!deployment?.id || redeploying) return;
-        if (!confirm(`Redeploy ${deployment.project_name} from the latest commit on ${deployment.branch || 'its branch'}?`)) return;
+    async function startRebuild(fn, failText) {
         setRedeploying(true);
         setRedeployMessage('');
         setLogs([]);
-        setRedeployNonce(n => n + 1);
+        setPollNonce(n => n + 1);
+        setTab('Logs');
         try {
-            await redeployProject(deployment.id);
+            await fn();
         } catch (e) {
-            setRedeployMessage(e.message || 'Redeploy failed to start.');
+            setRedeployMessage(e.message || failText);
         } finally {
             setRedeploying(false);
         }
+    }
+
+    async function handleRedeploy() {
+        if (!deployment?.id || redeploying) return;
+        const ok = await confirm({
+            title: 'Redeploy',
+            description: `Build ${deployment.project_name} from the latest commit on ${deployment.branch || 'its branch'} and swap it in once it's ready. The current version keeps serving until then.`,
+            confirmLabel: 'Redeploy',
+        });
+        if (!ok) return;
+        startRebuild(() => redeployProject(deployment.id), 'Redeploy failed to start.');
     }
 
     async function handleRollback(build) {
         if (!deployment?.id || redeploying) return;
-        if (!confirm(`Roll back ${deployment.project_name} to commit ${build.commit_hash}? This rebuilds and swaps in that version.`)) return;
-        setRedeploying(true);
-        setRedeployMessage('');
-        setLogs([]);
-        setRedeployNonce(n => n + 1);
-        try {
-            await rollbackToBuild(deployment.id, build.id);
-        } catch (e) {
-            setRedeployMessage(e.message || 'Rollback failed to start.');
-        } finally {
-            setRedeploying(false);
-        }
+        const ok = await confirm({
+            title: 'Roll back to this deployment?',
+            description: `This rebuilds commit ${build.commit_hash} and swaps it in for the current version.`,
+            confirmLabel: 'Roll Back',
+        });
+        if (!ok) return;
+        startRebuild(() => rollbackToBuild(deployment.id, build.id), 'Rollback failed to start.');
     }
 
-    // Load saved env vars into the editable rows once per deployment id — not on every
-    // poll tick, so it doesn't overwrite whatever the user is currently typing.
-    useEffect(() => {
-        if (!deployment || deployment.id === envVarsLoadedFor) return;
-        let parsed;
-        try {
-            parsed = deployment.env_vars ? JSON.parse(deployment.env_vars) : {};
-        } catch {
-            parsed = {};
+    async function handlePower() {
+        if (!deployment?.id || powerBusy) return;
+        const stopping = deployment.status === 'running';
+        if (stopping) {
+            const ok = await confirm({
+                title: `Stop ${deployment.project_name}?`,
+                description: 'The container stops and the URL stops responding until you start it again.',
+                confirmLabel: 'Stop',
+                tone: 'danger',
+            });
+            if (!ok) return;
         }
-        setEnvVarRows(Object.entries(parsed).map(([key, value]) => ({ key, value })));
-        setEnvVarsLoadedFor(deployment.id);
-    }, [deployment, envVarsLoadedFor]);
+        setPowerBusy(true);
+        try {
+            if (stopping) await stopDeployment(deployment.id);
+            else await restartDeployment(deployment.id);
+            setDeployment(d => ({ ...d, status: stopping ? 'stopped' : 'running' }));
+        } catch (e) {
+            setRedeployMessage(e.message || 'Action failed.');
+        } finally {
+            setPowerBusy(false);
+        }
+    }
 
     async function handleSaveEnvVars() {
         if (!deployment?.id) return;
         setSavingEnvVars(true);
-        setEnvSaveMessage('');
+        setEnvSaveMessage(null);
         try {
-            const envVars = envVarRows.reduce((acc, row) => {
-                if (row.key.trim()) acc[row.key.trim()] = row.value;
-                return acc;
-            }, {});
+            const envVars = rowsToEnvObject(envVarRows);
             await updateEnvVars(deployment.id, Object.keys(envVars).length > 0 ? envVars : null);
-            setEnvSaveMessage('Saved. Redeploy this project to apply the new values.');
-        } catch {
-            setEnvSaveMessage('Failed to save.');
+            setEnvSaveMessage({ tone: 'green', text: 'Saved. Redeploy to apply.' });
+        } catch (e) {
+            setEnvSaveMessage({ tone: 'red', text: e.message || 'Failed to save.' });
         } finally {
             setSavingEnvVars(false);
         }
     }
 
-    // Same one-time-load pattern as env vars: don't overwrite what the user is typing on every poll tick.
-    useEffect(() => {
-        if (!deployment || deployment.id === volumePathLoadedFor) return;
-        setVolumePathInput(deployment.volume_path || '');
-        setVolumePathLoadedFor(deployment.id);
-    }, [deployment, volumePathLoadedFor]);
-
     async function handleSaveVolumePath() {
         if (!deployment?.id) return;
         setSavingVolumePath(true);
-        setVolumeSaveMessage('');
+        setVolumeSaveMessage(null);
         try {
             await updateVolumePath(deployment.id, volumePathInput.trim() || null);
-            setVolumeSaveMessage('Saved. Redeploy this project to apply it.');
+            setVolumeSaveMessage({ tone: 'green', text: 'Saved. Redeploy to apply.' });
         } catch (e) {
-            setVolumeSaveMessage(e.message || 'Failed to save.');
+            setVolumeSaveMessage({ tone: 'red', text: e.message || 'Failed to save.' });
         } finally {
             setSavingVolumePath(false);
         }
@@ -181,14 +210,17 @@ function DeploymentDetail() {
     async function handleConnectDomain() {
         if (!deployment?.id || !domainInput.trim()) return;
         setDomainBusy(true);
-        setDomainMessage('');
+        setDomainMessage(null);
         try {
-            const result = await addCustomDomain(deployment.id, domainInput.trim());
-            setDeployment(d => ({ ...d, custom_domain: domainInput.trim() }));
+            const domain = domainInput.trim();
+            const result = await addCustomDomain(deployment.id, domain);
+            setDeployment(d => ({ ...d, custom_domain: domain }));
             setDomainInput('');
-            setDomainMessage(result.url?.startsWith('https') ? 'Connected with SSL.' : 'Connected over HTTP (SSL not attached — check DNS and try again).');
+            setDomainMessage(result.url?.startsWith('https')
+                ? { tone: 'green', text: 'Connected with SSL.' }
+                : { tone: 'neutral', text: 'Connected over HTTP — SSL not attached yet. Check DNS and try again.' });
         } catch (e) {
-            setDomainMessage(e.message || 'Failed to connect domain. Make sure its DNS points to this server.');
+            setDomainMessage({ tone: 'red', text: e.message || 'Failed to connect. Make sure its DNS points to this server.' });
         } finally {
             setDomainBusy(false);
         }
@@ -196,431 +228,446 @@ function DeploymentDetail() {
 
     async function handleRemoveDomain() {
         if (!deployment?.id) return;
+        const ok = await confirm({
+            title: `Remove ${deployment.custom_domain}?`,
+            description: 'The domain will stop pointing at this project. Your hgu.app subdomain keeps working.',
+            confirmLabel: 'Remove',
+            tone: 'danger',
+        });
+        if (!ok) return;
         setDomainBusy(true);
-        setDomainMessage('');
+        setDomainMessage(null);
         try {
             await removeCustomDomain(deployment.id);
             setDeployment(d => ({ ...d, custom_domain: null }));
         } catch (e) {
-            setDomainMessage(e.message || 'Failed to remove domain.');
+            setDomainMessage({ tone: 'red', text: e.message || 'Failed to remove domain.' });
         } finally {
             setDomainBusy(false);
         }
     }
 
-    if (!projectName) {
+    async function handleDelete() {
+        if (deleting) return;
+        const ok = await confirm({
+            title: 'Delete Project',
+            description: 'This permanently removes the container, its subdomain, custom domain and deployment history.',
+            confirmText: projectName,
+            confirmLabel: 'Delete',
+            tone: 'danger',
+        });
+        if (!ok) return;
+        setDeleting(true);
+        setDeleteMessage('');
+        try {
+            if (deployment?.id) await deleteDeployment(deployment.id);
+            navigate('/dashboard');
+        } catch (e) {
+            // e.g. 409 while a redeploy/rollback is running — the project was NOT deleted.
+            console.error(e);
+            setDeleteMessage(e.message || 'Delete failed.');
+        } finally {
+            setDeleting(false);
+        }
+    }
+
+    if (!projectName || notFound) {
         return (
-            <div className="max-w-2xl mx-auto py-12 text-center">
-                <div className="text-2xl font-semibold mb-3 tracking-tight">No project selected</div>
-                <p className="text-zinc-400 mb-6">Please start a deployment from the New Deployment page.</p>
-                <button
-                    onClick={() => navigate("/dashboard")}
-                    className="px-6 py-3 bg-white text-black font-semibold rounded-2xl hover:bg-zinc-100 transition"
-                >
-                    Back to Dashboard
-                </button>
-            </div>
+            <Container className="pt-16">
+                <EmptyState
+                    icon={<Icon.Globe size={18} />}
+                    title={notFound ? 'Project not found' : 'No project selected'}
+                    description={notFound ? `“${projectName}” doesn't exist or was deleted.` : 'Pick a project from the overview.'}
+                    action={<Button variant="primary" onClick={() => navigate('/dashboard')}>Back to Overview</Button>}
+                />
+            </Container>
         );
     }
 
-    // Always show using project name as subdomain (demo visual cleanliness)
-    const getDemoDisplayUrl = (dep) => {
-        if (!dep) return null;
-
-        const name = (dep.project_name || 'project')
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, '-')
-            .replace(/-+/g, '-')
-            .replace(/^-|-$/g, '');
-
-        return `https://${name}.hgu.app`;
-    };
-
-    const serviceUrl = getDemoDisplayUrl(deployment);
-
-    const isApk = deployment?.service_type === 'apk';
-
-    // The DB record's status is the source of truth once it exists. Scanning log
-    // text for "❌"/"error" is only a fallback for the brief window before the
-    // deployment row has been created (e.g. an early validation failure).
-    const effectiveIsFailed = deployment
+    const url = deploymentUrl(deployment || { project_name: projectName });
+    const isBuilding = !deployment || deployment.status === 'pending' || deployment.status === 'building';
+    const isFailed = deployment
         ? deployment.status === 'failed'
         : logs.some(l => typeof l === 'string' && l.includes('❌'));
-
-    const isBuilding = !deployment || deployment.status === 'pending' || deployment.status === 'building';
+    const isLive = deployment?.status === 'running' || deployment?.status === 'completed';
+    const currentBuild = builds.find(b => b.status === 'success');
 
     return (
-        <div className="max-w-5xl mx-auto py-8">
-
-
-
-            {/* Header */}
-            <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-8">
-                <div>
-                    <div className="uppercase tracking-[3px] text-[10px] font-semibold text-zinc-500 mb-1">DEPLOYMENT</div>
-                    <h1 className="text-4xl font-semibold tracking-[-1.5px]">{projectName}</h1>
-                    {isApk && (
-                        <p className="text-sm text-amber-400 mt-2">
-                            APK Build — first build can take 1-5 minutes
-                        </p>
-                    )}
-                </div>
-                <button
-                    onClick={() => navigate("/dashboard")}
-                    className="px-5 py-2 text-sm font-medium border border-zinc-700 hover:bg-zinc-800 text-zinc-300 rounded-2xl transition self-start sm:self-auto"
-                >
-                    Back to Dashboard
-                </button>
-            </div>
-
-
-
-            {/* Failure Notice (clean, not overwhelming) */}
-            {effectiveIsFailed && (
-                <div className="mb-6 border border-red-900 bg-red-950/30 rounded-3xl p-5">
-                    <div className="flex items-center gap-3">
-                        <div className="font-semibold text-red-400">Deployment Failed</div>
-                        <div className="text-sm text-red-400/80">— Check the logs below for details</div>
-                    </div>
-                </div>
-            )}
-
-            {/* Service Info Card */}
-            {deployment && (
-                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 mb-6">
-                    <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-5">
-                        <div>
-                            <div className="font-semibold text-2xl tracking-tight mb-2">{deployment.project_name}</div>
-
-                            <div className="flex items-center gap-3">
-                                <span className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold tracking-wide ${
-                                    deployment.status === 'completed' || deployment.status === 'running'
-                                        ? 'bg-emerald-500/10 text-emerald-400'
-                                        : effectiveIsFailed
-                                            ? 'bg-red-500/10 text-red-400'
-                                            : 'bg-amber-500/10 text-amber-400'
-                                }`}>
-                                    {deployment.status || (effectiveIsFailed ? 'failed' : 'in progress')}
-                                </span>
-                                <span className="text-xs px-3 py-1 bg-zinc-800 rounded-full text-zinc-400">
-                                    {deployment.service_type === 'apk' ? 'APK' : 'Web'}
-                                </span>
-                                {deployment.service_type === 'web' && deployment.branch && (
-                                    <button
-                                        onClick={handleRedeploy}
-                                        disabled={redeploying}
-                                        className="text-xs px-3 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-full transition disabled:opacity-60"
-                                    >
-                                        {redeploying ? 'Redeploying...' : '↻ Redeploy'}
-                                    </button>
-                                )}
-                                {deployment.service_type === 'web' && (
-                                    deployment.github_webhook_id ? (
-                                        <span className="text-xs px-3 py-1 bg-emerald-500/10 text-emerald-400 rounded-full" title={`Pushes to ${deployment.branch} redeploy this automatically`}>
-                                            🔗 Auto-redeploy on
-                                        </span>
-                                    ) : deployment.branch && (
-                                        <span className="text-xs px-3 py-1 bg-zinc-800 text-zinc-500 rounded-full" title="Webhook registration failed or hasn't run — use the Redeploy button instead">
-                                            Auto-redeploy off
-                                        </span>
-                                    )
-                                )}
-                            </div>
-                            {redeployMessage && <p className="text-xs text-red-400 mt-2">{redeployMessage}</p>}
+        <>
+            {/* Project header */}
+            <div className="border-b border-line">
+                <Container className="pt-8 sm:pt-10">
+                    <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="min-w-0">
+                            <button onClick={() => navigate('/dashboard')} className="mb-3 inline-flex items-center gap-1.5 text-13 text-neutral-400 transition hover:text-neutral-100">
+                                <Icon.ArrowLeft size={14} /> Overview
+                            </button>
+                            <h1 className="truncate text-[28px] font-semibold leading-tight tracking-[-0.03em] text-white sm:text-[32px]">{projectName}</h1>
                         </div>
-
-                        {deployment.apk_url ? (
-                            <div className="flex flex-wrap gap-2">
-                                <a
-                                    href={apkDownloadUrl(deployment.id)}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center justify-center px-6 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold rounded-2xl transition"
-                                >
-                                    Download APK
-                                </a>
-                                {deployment.aab_url && (
-                                    <a
-                                        href={aabDownloadUrl(deployment.id)}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="inline-flex items-center justify-center px-6 py-2.5 bg-violet-600 hover:bg-violet-500 text-white text-sm font-semibold rounded-2xl transition"
-                                        title="Android App Bundle — for Play Store upload"
-                                    >
-                                        Download AAB
-                                    </a>
-                                )}
-                            </div>
-                        ) : serviceUrl && !isBuilding && (
-                            <div className="text-left md:text-right">
-                                <div className="text-xs text-zinc-500 mb-1">Service URL</div>
-                                <a
-                                    href={serviceUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="text-lg font-semibold text-white hover:text-blue-400 break-all"
-                                >
-                                    {serviceUrl}
-                                </a>
-                            </div>
-                        )}
-                    </div>
-                </div>
-            )}
-
-            {/* Environment Variables (Web only) */}
-            {deployment && deployment.service_type !== 'apk' && (
-                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 mb-6">
-                    <div className="flex items-center justify-between mb-1">
-                        <div className="font-semibold tracking-tight">Environment Variables</div>
-                        <button
-                            type="button"
-                            onClick={() => setEnvVarRows(rows => [...rows, { key: '', value: '' }])}
-                            className="text-xs px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg transition"
-                        >
-                            + Add variable
-                        </button>
-                    </div>
-                    <p className="text-xs text-zinc-500 mb-4">Changes apply on the next redeploy of this project, not to the currently running container.</p>
-
-                    {envVarRows.length === 0 ? (
-                        <p className="text-xs text-zinc-500">None set.</p>
-                    ) : (
-                        <div className="space-y-2 mb-4">
-                            {envVarRows.map((row, i) => (
-                                <div key={i} className="flex gap-2">
-                                    <input
-                                        type="text"
-                                        placeholder="KEY"
-                                        value={row.key}
-                                        onChange={(e) => setEnvVarRows(rows => rows.map((r, ri) => ri === i ? { ...r, key: e.target.value } : r))}
-                                        className="w-2/5 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-white text-sm font-mono placeholder:text-zinc-600 focus:outline-none focus:border-white/60"
-                                    />
-                                    <input
-                                        type="text"
-                                        placeholder="value"
-                                        value={row.value}
-                                        onChange={(e) => setEnvVarRows(rows => rows.map((r, ri) => ri === i ? { ...r, value: e.target.value } : r))}
-                                        className="flex-1 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-white text-sm font-mono placeholder:text-zinc-600 focus:outline-none focus:border-white/60"
-                                    />
-                                    <button
-                                        type="button"
-                                        onClick={() => setEnvVarRows(rows => rows.filter((_, ri) => ri !== i))}
-                                        className="px-3 text-zinc-500 hover:text-red-400 transition"
-                                        aria-label="Remove variable"
-                                    >
-                                        ✕
-                                    </button>
-                                </div>
-                            ))}
-                        </div>
-                    )}
-
-                    <div className="flex items-center gap-3">
-                        <button
-                            onClick={handleSaveEnvVars}
-                            disabled={savingEnvVars}
-                            className="px-5 py-2 text-sm font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl transition disabled:opacity-60"
-                        >
-                            {savingEnvVars ? 'Saving...' : 'Save'}
-                        </button>
-                        {envSaveMessage && <span className="text-xs text-zinc-400">{envSaveMessage}</span>}
-                    </div>
-                </div>
-            )}
-
-            {/* Persistent Volume (Web only) */}
-            {deployment && deployment.service_type === 'web' && (
-                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 mb-6">
-                    <div className="font-semibold tracking-tight mb-1">Persistent Data Path</div>
-                    <p className="text-xs text-zinc-500 mb-4">
-                        An in-container path backed by a named Docker volume, so its contents survive redeploys
-                        instead of being wiped along with the old container — e.g. <code className="text-zinc-400">/app/data</code>.
-                        Leave blank to disable.
-                    </p>
-                    <div className="flex items-center gap-3 mb-2">
-                        <input
-                            type="text"
-                            placeholder="/app/data"
-                            value={volumePathInput}
-                            onChange={(e) => setVolumePathInput(e.target.value)}
-                            className="flex-1 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-white text-sm font-mono placeholder:text-zinc-600 focus:outline-none focus:border-white/60"
-                        />
-                        <button
-                            onClick={handleSaveVolumePath}
-                            disabled={savingVolumePath}
-                            className="px-5 py-2 text-sm font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl transition disabled:opacity-60"
-                        >
-                            {savingVolumePath ? 'Saving...' : 'Save'}
-                        </button>
-                    </div>
-                    {volumeSaveMessage && <p className="text-xs text-zinc-400">{volumeSaveMessage}</p>}
-                </div>
-            )}
-
-            {/* Custom Domain (Web only) */}
-            {deployment && deployment.service_type !== 'apk' && (
-                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 mb-6">
-                    <div className="font-semibold tracking-tight mb-1">Custom Domain</div>
-
-                    {deployment.custom_domain ? (
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                            <a
-                                href={`https://${deployment.custom_domain}`}
+                        <div className="flex flex-wrap items-center gap-2">
+                            {deployment?.branch && (
+                                <Button onClick={handleRedeploy} loading={redeploying} disabled={isBuilding}>
+                                    {!redeploying && <Icon.Refresh size={14} />} Redeploy
+                                </Button>
+                            )}
+                            <Button
+                                variant="primary"
+                                as={isLive ? 'a' : 'button'}
+                                href={isLive ? url : undefined}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="text-sm font-mono text-white hover:text-blue-400 break-all"
+                                disabled={!isLive}
+                                className={cx(!isLive && 'pointer-events-none opacity-50')}
                             >
-                                {deployment.custom_domain}
-                            </a>
-                            <button
-                                onClick={handleRemoveDomain}
-                                disabled={domainBusy}
-                                className="px-4 py-1.5 text-sm font-medium bg-red-500/10 hover:bg-red-500/15 text-red-400 rounded-xl transition disabled:opacity-60"
+                                Visit <Icon.External size={13} />
+                            </Button>
+                            <Menu
+                                trigger={({ toggle }) => (
+                                    <Button size="icon" onClick={toggle} aria-label="More actions"><Icon.Dots size={16} /></Button>
+                                )}
                             >
-                                Remove
-                            </button>
+                                {(deployment?.status === 'running' || deployment?.status === 'stopped') && (
+                                    <MenuItem
+                                        icon={deployment.status === 'running' ? <Icon.Stop size={14} /> : <Icon.Play size={14} />}
+                                        onClick={handlePower}
+                                        disabled={powerBusy}
+                                    >
+                                        {deployment.status === 'running' ? 'Stop Container' : 'Start Container'}
+                                    </MenuItem>
+                                )}
+                                <MenuItem icon={<Icon.Refresh size={14} />} onClick={() => setPollNonce(n => n + 1)}>Refresh</MenuItem>
+                                <MenuSeparator />
+                                <MenuItem tone="danger" icon={<Icon.Trash size={14} />} onClick={handleDelete}>Delete Project</MenuItem>
+                            </Menu>
                         </div>
-                    ) : (
-                        <>
-                            <p className="text-xs text-zinc-500 mb-4">
-                                Point a DNS A record for your domain to this server's IP first, then connect it here.
-                            </p>
-                            <div className="flex gap-2">
-                                <input
-                                    type="text"
-                                    placeholder="myapp.com"
-                                    value={domainInput}
-                                    onChange={(e) => setDomainInput(e.target.value)}
-                                    className="flex-1 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-800 text-white text-sm font-mono placeholder:text-zinc-600 focus:outline-none focus:border-white/60"
-                                />
-                                <button
-                                    onClick={handleConnectDomain}
-                                    disabled={domainBusy || !domainInput.trim()}
-                                    className="px-5 py-2 text-sm font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl transition disabled:opacity-60"
-                                >
-                                    {domainBusy ? 'Connecting...' : 'Connect'}
-                                </button>
-                            </div>
-                        </>
-                    )}
-                    {domainMessage && <p className="text-xs text-zinc-400 mt-3">{domainMessage}</p>}
-                </div>
-            )}
-
-            {/* Deployment History (Web only) */}
-            {deployment && deployment.service_type === 'web' && builds.length > 0 && (
-                <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 mb-6">
-                    <div className="font-semibold tracking-tight mb-1">Deployment History</div>
-                    <p className="text-xs text-zinc-500 mb-4">Roll back to any previous successful build.</p>
-
-                    <div className="divide-y divide-zinc-800">
-                        {builds.map((build, i) => {
-                            const isCurrent = i === 0 && build.status === 'success';
-                            return (
-                                <div key={build.id} className="py-3 flex items-center justify-between gap-3">
-                                    <div className="min-w-0">
-                                        <div className="flex items-center gap-2">
-                                            <span className="font-mono text-sm text-white">{build.commit_hash || '—'}</span>
-                                            <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
-                                                build.status === 'success' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'
-                                            }`}>
-                                                {build.status}
-                                            </span>
-                                            {build.triggered_by !== 'manual' && (
-                                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400">{build.triggered_by}</span>
-                                            )}
-                                            {isCurrent && <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-400">current</span>}
-                                        </div>
-                                        <div className="text-xs text-zinc-500 mt-0.5">{new Date(build.created_at).toLocaleString()}</div>
-                                    </div>
-                                    {!isCurrent && build.status === 'success' && (
-                                        <button
-                                            onClick={() => handleRollback(build)}
-                                            disabled={redeploying}
-                                            className="shrink-0 px-3 py-1.5 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg transition disabled:opacity-60"
-                                        >
-                                            Rollback to this
-                                        </button>
-                                    )}
-                                </div>
-                            );
-                        })}
                     </div>
-                </div>
-            )}
 
-            {/* Logs Section */}
-            <div className="flex items-center justify-between mb-3 px-1">
-                <div className="font-semibold tracking-tight">Live Logs</div>
-                <span className="text-xs text-zinc-500 font-mono">{logs.length} lines</span>
+                    <nav className="scrollbar-hide -mb-px -ml-3 mt-6 flex overflow-x-auto" aria-label="Project">
+                        {TABS.map(t => (
+                            <button
+                                key={t}
+                                onClick={() => setTab(t)}
+                                className={cx(
+                                    'relative whitespace-nowrap px-3 pb-3 text-13 transition-colors',
+                                    tab === t ? 'text-white' : 'text-neutral-400 hover:text-neutral-100',
+                                )}
+                            >
+                                {t}
+                                {t === 'Deployments' && builds.length > 0 && (
+                                    <span className="ml-1.5 font-mono text-2xs text-neutral-500">{builds.length}</span>
+                                )}
+                                {tab === t && <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-full bg-white" />}
+                            </button>
+                        ))}
+                    </nav>
+                </Container>
             </div>
 
-            <div
-                ref={logContainerRef}
-                className="bg-zinc-950 border border-zinc-800 rounded-3xl p-6 font-mono text-sm text-emerald-400 h-[450px] overflow-y-auto whitespace-pre-wrap"
-            >
-                {logs.length === 0 ? (
-                    <div className="text-zinc-500">Waiting for logs...</div>
-                ) : (
+            <Container className="space-y-6 pt-8">
+                {redeployMessage && (
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-red-500/25 bg-red-500/[0.06] px-4 py-3 text-13 text-red-200">
+                        {redeployMessage}
+                        <button onClick={() => setRedeployMessage('')} className="text-red-200/60 hover:text-red-100" aria-label="Dismiss"><Icon.X size={14} /></button>
+                    </div>
+                )}
+                {deleteMessage && (
+                    <div className="rounded-lg border border-red-500/25 bg-red-500/[0.06] px-4 py-3 text-13 text-red-200">
+                        Not deleted: {deleteMessage}
+                    </div>
+                )}
+
+                {/* ---------------- Overview ---------------- */}
+                {tab === 'Overview' && (
                     <>
-                        {logs.map((log, index) => (
-                            <div key={index} className="mb-1 leading-relaxed">{log}</div>
-                        ))}
-                        <div ref={bottomRef} />
+                        <section className="overflow-hidden rounded-lg border border-line bg-bg-raised">
+                            <div className="flex items-center justify-between border-b border-line px-5 py-3.5 sm:px-6">
+                                <h2 className="text-sm font-semibold text-neutral-100">Production Deployment</h2>
+                                <Button size="xs" variant="ghost" onClick={() => setTab('Logs')}>
+                                    <Icon.Terminal size={13} /> Build Logs
+                                </Button>
+                            </div>
+                            <div className="grid grid-cols-1 gap-6 p-5 sm:p-6 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+                                {/* Preview tile */}
+                                <a
+                                    href={isLive ? url : undefined}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={cx(
+                                        'group relative flex aspect-[16/10] flex-col overflow-hidden rounded-md border border-line bg-bg',
+                                        isLive && 'transition hover:border-line-strong',
+                                    )}
+                                >
+                                    <div className="flex h-7 shrink-0 items-center gap-1.5 border-b border-line px-3">
+                                        <span className="h-2 w-2 rounded-full bg-white/10" />
+                                        <span className="h-2 w-2 rounded-full bg-white/10" />
+                                        <span className="h-2 w-2 rounded-full bg-white/10" />
+                                        <span className="ml-2 truncate font-mono text-2xs text-neutral-600">{stripProtocol(url)}</span>
+                                    </div>
+                                    <div
+                                        className="flex flex-1 items-center justify-center"
+                                        style={{ backgroundImage: 'radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px)', backgroundSize: '14px 14px' }}
+                                    >
+                                        {!deployment ? (
+                                            <Skeleton className="h-4 w-32" />
+                                        ) : isBuilding ? (
+                                            <span className="text-13 text-neutral-500">Building…</span>
+                                        ) : isFailed ? (
+                                            <span className="text-13 text-red-400/80">Build failed</span>
+                                        ) : deployment.status === 'stopped' ? (
+                                            <span className="text-13 text-neutral-500">Stopped</span>
+                                        ) : (
+                                            <span className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-bg-raised px-3 py-1 text-xs text-neutral-300 transition group-hover:text-white">
+                                                Open site <Icon.External size={12} />
+                                            </span>
+                                        )}
+                                    </div>
+                                </a>
+
+                                {/* Facts */}
+                                {!deployment ? (
+                                    <div className="space-y-5">
+                                        {[0, 1, 2, 3].map(i => <Skeleton key={i} className="h-9 w-full max-w-sm" />)}
+                                    </div>
+                                ) : (
+                                    <div className="grid grid-cols-1 content-start gap-x-8 gap-y-6 sm:grid-cols-2">
+                                        <div className="sm:col-span-2">
+                                            <Field label="Domains">
+                                                <div className="space-y-1">
+                                                    <div className="flex items-center gap-1">
+                                                        <a href={url} target="_blank" rel="noopener noreferrer" className="truncate font-medium hover:underline hover:underline-offset-2">
+                                                            {stripProtocol(url)}
+                                                        </a>
+                                                        <CopyButton value={url} />
+                                                    </div>
+                                                    {deployment.custom_domain && (
+                                                        <div className="flex items-center gap-1">
+                                                            <a href={`https://${deployment.custom_domain}`} target="_blank" rel="noopener noreferrer" className="truncate font-medium hover:underline hover:underline-offset-2">
+                                                                {deployment.custom_domain}
+                                                            </a>
+                                                            <CopyButton value={`https://${deployment.custom_domain}`} />
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            </Field>
+                                        </div>
+                                        <Field label="Status">
+                                            <StatusBadge status={deployment.status} />
+                                        </Field>
+                                        <Field label="Created">
+                                            <span title={fullDate(deployment.created_at)}>
+                                                {relativeTime(deployment.created_at)}
+                                            </span>
+                                        </Field>
+                                        <Field label="Source">
+                                            <div className="space-y-1 text-13">
+                                                {deployment.repository_name && (
+                                                    <div className="flex items-center gap-1.5 text-neutral-200">
+                                                        <Icon.Github size={13} className="text-neutral-500" />
+                                                        <span className="truncate">{deployment.repository_name}</span>
+                                                    </div>
+                                                )}
+                                                <div className="flex items-center gap-1.5 text-neutral-200">
+                                                    <Icon.Branch size={13} className="text-neutral-500" />
+                                                    <span className="truncate font-mono text-xs">{deployment.branch || 'main'}</span>
+                                                </div>
+                                                {currentBuild?.commit_hash && (
+                                                    <div className="flex items-center gap-1.5 text-neutral-400">
+                                                        <Icon.Commit size={13} className="text-neutral-500" />
+                                                        <span className="font-mono text-xs">{currentBuild.commit_hash.slice(0, 7)}</span>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </Field>
+                                        <Field label="Git Integration">
+                                            {deployment.github_webhook_id ? (
+                                                <span className="inline-flex items-center gap-1.5 text-13 text-neutral-200" title={`Pushes to ${deployment.branch} redeploy automatically`}>
+                                                    <Icon.Webhook size={13} className="text-emerald-400" /> Auto-deploy on push
+                                                </span>
+                                            ) : (
+                                                <span className="inline-flex items-center gap-1.5 text-13 text-neutral-500" title="Webhook registration failed or hasn't run — use Redeploy instead">
+                                                    <Icon.Webhook size={13} /> Not connected
+                                                </span>
+                                            )}
+                                        </Field>
+                                    </div>
+                                )}
+                            </div>
+                        </section>
+
+                        {isFailed && (
+                            <div className="flex flex-col gap-3 rounded-lg border border-red-500/25 bg-red-500/[0.05] p-4 sm:flex-row sm:items-center sm:justify-between">
+                                <div>
+                                    <div className="text-sm font-medium text-red-200">The latest build failed</div>
+                                    <div className="text-13 text-red-200/70">Open the build logs to see what went wrong.</div>
+                                </div>
+                                <Button onClick={() => setTab('Logs')}>View Logs</Button>
+                            </div>
+                        )}
+
+                        {builds.length > 0 && (
+                            <section className="overflow-hidden rounded-lg border border-line bg-bg-raised">
+                                <div className="flex items-center justify-between border-b border-line px-5 py-3.5 sm:px-6">
+                                    <h2 className="text-sm font-semibold text-neutral-100">Recent Deployments</h2>
+                                    <Button size="xs" variant="ghost" onClick={() => setTab('Deployments')}>
+                                        View all <Icon.ChevronRight size={13} />
+                                    </Button>
+                                </div>
+                                <BuildList builds={builds.slice(0, 3)} />
+                            </section>
+                        )}
                     </>
                 )}
-            </div>
 
-            {/* Action Buttons */}
-            <div className="mt-6 flex flex-wrap items-center gap-3">
-                <button
-                    onClick={() => window.location.reload()}
-                    className="px-5 py-2.5 text-sm font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-2xl transition"
-                >
-                    Refresh Logs
-                </button>
+                {/* ---------------- Deployments ---------------- */}
+                {tab === 'Deployments' && (
+                    builds.length === 0 ? (
+                        <EmptyState icon={<Icon.Rollback size={18} />} title="No deployment history yet" description="Each redeploy or push creates an entry here that you can roll back to." />
+                    ) : (
+                        <section className="overflow-hidden rounded-lg border border-line bg-bg-raised">
+                            <BuildList builds={builds} onRollback={handleRollback} busy={redeploying} />
+                        </section>
+                    )
+                )}
 
-                <button
-                    onClick={async () => {
-                        if (deleting || !confirm('Delete this deployment record?')) return;
-                        setDeleting(true);
-                        setDeleteMessage('');
-                        try {
-                            if (deployment?.id) {
-                                await deleteDeployment(deployment.id);
+                {/* ---------------- Logs ---------------- */}
+                {tab === 'Logs' && (
+                    <LogViewer logs={logs} live={isBuilding} title={`${projectName} — build & runtime`} height="h-[calc(100vh-340px)] min-h-[360px]" />
+                )}
+
+                {/* ---------------- Settings ---------------- */}
+                {tab === 'Settings' && deployment && (
+                    <div className="space-y-6">
+                        <Section
+                            title="Environment Variables"
+                            description="Variables are injected into the container at build and run time. Changes apply on the next redeploy."
+                            footer={
+                                <>
+                                    <InlineMessage message={envSaveMessage?.text} tone={envSaveMessage?.tone} />
+                                    <Button variant="primary" className="ml-auto" onClick={handleSaveEnvVars} loading={savingEnvVars}>Save</Button>
+                                </>
                             }
-                            navigate('/dashboard');
-                        } catch (e) {
-                            // e.g. 409 while a redeploy/rollback of this project is running:
-                            // stay on the page and say why — the project was NOT deleted.
-                            console.error(e);
-                            setDeleteMessage(e.message || 'Delete failed.');
-                        } finally {
-                            setDeleting(false);
-                        }
-                    }}
-                    disabled={deleting}
-                    className="px-5 py-2.5 text-sm font-medium bg-red-600 hover:bg-red-500 text-white rounded-2xl transition ml-auto disabled:opacity-60"
-                >
-                    {deleting ? 'Deleting...' : 'Delete Record'}
-                </button>
-            </div>
-            {deleteMessage && <p className="text-xs text-red-400 mt-2 text-right">{deleteMessage}</p>}
+                        >
+                            <EnvVarEditor rows={envVarRows} onChange={setEnvVarRows} />
+                        </Section>
 
-            {effectiveIsFailed && (
-                <div className="mt-4 text-sm text-red-600 dark:text-red-400">
-                    This deployment failed. Check the logs above for details.
-                </div>
-            )}
+                        <Section
+                            title="Domains"
+                            description={deployment.custom_domain
+                                ? 'Your project is reachable on these domains.'
+                                : <>Add a DNS <span className="font-mono text-xs text-neutral-300">A</span> record pointing your domain at this server first, then connect it here.</>}
+                            footer={(!deployment.custom_domain || domainMessage) && (
+                                <>
+                                    <InlineMessage message={domainMessage?.text} tone={domainMessage?.tone} />
+                                    {!deployment.custom_domain && (
+                                        <Button variant="primary" className="ml-auto" onClick={handleConnectDomain} loading={domainBusy} disabled={!domainInput.trim()}>
+                                            Add Domain
+                                        </Button>
+                                    )}
+                                </>
+                            )}
+                        >
+                            <div className="divide-y divide-line overflow-hidden rounded-md border border-line">
+                                <div className="flex items-center justify-between gap-3 bg-bg px-4 py-3">
+                                    <div className="flex min-w-0 items-center gap-2.5">
+                                        <StatusDot status={deployment.status} />
+                                        <span className="truncate text-sm font-medium text-neutral-100">{stripProtocol(url)}</span>
+                                    </div>
+                                    <Tag>Default</Tag>
+                                </div>
+                                {deployment.custom_domain ? (
+                                    <div className="flex items-center justify-between gap-3 bg-bg px-4 py-3">
+                                        <div className="flex min-w-0 items-center gap-2.5">
+                                            <Icon.Lock size={13} className="text-neutral-500" />
+                                            <a href={`https://${deployment.custom_domain}`} target="_blank" rel="noopener noreferrer" className="truncate text-sm font-medium text-neutral-100 hover:underline hover:underline-offset-2">
+                                                {deployment.custom_domain}
+                                            </a>
+                                        </div>
+                                        <Button size="xs" variant="danger-ghost" onClick={handleRemoveDomain} loading={domainBusy}>Remove</Button>
+                                    </div>
+                                ) : (
+                                    <div className="bg-bg p-3">
+                                        <input
+                                            value={domainInput}
+                                            onChange={(e) => setDomainInput(e.target.value)}
+                                            onKeyDown={(e) => { if (e.key === 'Enter') handleConnectDomain(); }}
+                                            placeholder="example.com"
+                                            className="input font-mono text-13"
+                                            spellCheck={false}
+                                            aria-label="Custom domain"
+                                        />
+                                    </div>
+                                )}
+                            </div>
+                        </Section>
 
-            {isApk && isBuilding && !effectiveIsFailed && (
-                <div className="mt-4 text-xs text-zinc-500 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-4">
-                    APK builds are faster after the first run thanks to Docker image and dependency caching.
-                    This is normal and only happens once. The build will continue in the background.
-                </div>
-            )}
-        </div>
+                        <Section
+                            title="Persistent Storage"
+                            description="An in-container path backed by a named volume, so files there survive redeploys instead of being wiped with the old container. Leave blank to disable."
+                            footer={
+                                <>
+                                    <InlineMessage message={volumeSaveMessage?.text} tone={volumeSaveMessage?.tone} />
+                                    <Button variant="primary" className="ml-auto" onClick={handleSaveVolumePath} loading={savingVolumePath}>Save</Button>
+                                </>
+                            }
+                        >
+                            <div className="relative max-w-md">
+                                <Icon.Database size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-neutral-500" />
+                                <input
+                                    value={volumePathInput}
+                                    onChange={(e) => setVolumePathInput(e.target.value)}
+                                    placeholder="/app/data"
+                                    className="input pl-9 font-mono text-13"
+                                    spellCheck={false}
+                                    aria-label="Persistent data path"
+                                />
+                            </div>
+                        </Section>
+
+                        <Section
+                            tone="danger"
+                            title="Delete Project"
+                            description="Permanently removes the container, subdomain, custom domain and all deployment history. This cannot be undone."
+                            footer={<Button variant="danger" className="ml-auto" onClick={handleDelete} loading={deleting}>Delete</Button>}
+                        />
+                    </div>
+                )}
+            </Container>
+        </>
+    );
+}
+
+function BuildList({ builds, onRollback, busy }) {
+    const currentId = builds.find(b => b.status === 'success')?.id;
+    return (
+        <ul className="divide-y divide-line">
+            {builds.map((build) => {
+                const isCurrent = build.id === currentId;
+                return (
+                    <li key={build.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-5 py-3.5 sm:grid-cols-[170px_minmax(0,1fr)_140px_auto] sm:px-6">
+                        <div className="flex items-center gap-2">
+                            <span className="font-mono text-13 text-neutral-100">{(build.commit_hash || '—').slice(0, 7)}</span>
+                            {isCurrent && <Tag tone="blue">Current</Tag>}
+                        </div>
+                        <div className="hidden items-center gap-3 sm:flex">
+                            <StatusBadge status={build.status} />
+                            {build.triggered_by && build.triggered_by !== 'manual' && <Tag>{build.triggered_by}</Tag>}
+                        </div>
+                        <div className="hidden text-13 text-neutral-500 sm:block" title={fullDate(build.created_at)}>
+                            {relativeTime(build.created_at)}
+                        </div>
+                        <div className="flex justify-end">
+                            {onRollback && !isCurrent && build.status === 'success' ? (
+                                <Button size="xs" onClick={() => onRollback(build)} disabled={busy}>
+                                    <Icon.Rollback size={13} /> Roll back
+                                </Button>
+                            ) : (
+                                <span className="text-13 text-neutral-500 sm:hidden">{relativeTime(build.created_at)}</span>
+                            )}
+                        </div>
+                    </li>
+                );
+            })}
+        </ul>
     );
 }
 
