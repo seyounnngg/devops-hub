@@ -20,6 +20,17 @@ const { verifyWebhookSignature } = require('./utils/verifyWebhookSignature');
 const deployLock = require('./utils/deployLock');
 const { resolveInternalPort } = require('./utils/internalPort');
 const { deleteDeploymentRecords, deleteUserRecords } = require('./utils/deploymentCleanup');
+const { parseAllowedGithubIds, isAllowedGithubId, createAllowlistMiddleware, notAllowedPage } = require('./utils/accessControl');
+const { createWebhookReceiver, runWebhookRedeploy } = require('./utils/webhookReceiver');
+
+// Hub access allowlist — fail-closed: an empty or missing list lets nobody in.
+const ALLOWED_GITHUB_IDS = parseAllowedGithubIds(process.env.ALLOWED_GITHUB_IDS);
+if (ALLOWED_GITHUB_IDS.size === 0) {
+    console.warn('[access] ALLOWED_GITHUB_IDS is empty — every login and session will be refused.');
+} else {
+    console.log(`[access] Hub access limited to ${ALLOWED_GITHUB_IDS.size} GitHub account(s).`);
+}
+const isAllowedOwner = (githubUserId) => isAllowedGithubId(ALLOWED_GITHUB_IDS, githubUserId);
 
 // Ensure directories that will be used for builds and APK artifacts
 const { APK_DIR, APK_BUILD_DIR } = require('./utils/paths');
@@ -81,6 +92,17 @@ const pool = mysql.createPool({
     password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME
 });
+
+// Every non-public request carrying a session for an account that is not on
+// the allowlist: revoke that account's sessions, clear the cookie, 403.
+// Registered before all routes (the routes map only 401 from auth, so a 403
+// thrown inside them would turn into a 500).
+app.use(createAllowlistMiddleware({
+    allowedIds: ALLOWED_GITHUB_IDS,
+    verifyToken: (token) => jwt.verify(token, process.env.JWT_SECRET),
+    revokeSessions: (githubUserId) => pool.execute('DELETE FROM user_sessions WHERE github_user_id = ?', [githubUserId]),
+    cookieOptions: () => sessionCookieOptions(),
+}));
 
 function logsKey(githubUserId, projectName) {
     return `${githubUserId}:${projectName}`;
@@ -179,6 +201,15 @@ async function getAuthenticatedUser(req) {
     if (!decoded.token_id) {
         const err = new Error('Invalid session');
         err.status = 401;
+        throw err;
+    }
+
+    // Backstop for the allowlist middleware (which answers 403 first). 401 here
+    // because every route already maps an auth 401 correctly.
+    if (!isAllowedOwner(decoded.id)) {
+        const err = new Error('This GitHub account is not allowed on this Hub');
+        err.status = 401;
+        err.code = 'NOT_ALLOWED';
         throw err;
     }
 
@@ -447,6 +478,15 @@ app.get('/auth/github/callback', async (req, res) => {
 
         const user = userResponse.data;
         const githubUserId = user.id;
+
+        // Allowlist: no session, no cookie, and the GitHub token is not stored.
+        if (!isAllowedOwner(githubUserId)) {
+            console.warn(`[access] Refused login for GitHub user ${githubUserId} (not in ALLOWED_GITHUB_IDS)`);
+            await pool.execute('DELETE FROM user_sessions WHERE github_user_id = ?', [String(githubUserId)])
+                .catch((e) => console.error('[access] Session cleanup on refused login failed:', e.message));
+            res.clearCookie('session', sessionCookieOptions());
+            return res.status(403).type('html').send(notAllowedPage(FRONTEND_URL));
+        }
 
         const tokenId = crypto.randomUUID();
         const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 1 day
@@ -1018,14 +1058,13 @@ function startWebhookRedeploy(deploymentId) {
     }
     (async () => {
         try {
-            const deployment = await loadDeploymentById(deploymentId);
-            if (!deployment) return; // deleted meanwhile
-            const identity = await getLatestGithubIdentity(deployment.github_user_id);
-            if (!identity) {
-                console.error(`[webhook] No active session for user ${deployment.github_user_id} — cannot auto-redeploy ${deployment.project_name}.`);
-                return;
-            }
-            await runRedeploy(identity, deployment, { triggeredBy: 'webhook' });
+            await runWebhookRedeploy({
+                deploymentId,
+                loadDeployment: loadDeploymentById,
+                isOwnerAllowed: isAllowedOwner,
+                getIdentity: getLatestGithubIdentity,
+                runRedeploy,
+            });
         } catch (err) {
             console.error(`[webhook] Redeploy failed for deployment ${deploymentId}:`, err.message);
         } finally {
@@ -1048,61 +1087,17 @@ function drainPendingWebhook(deploymentId) {
 // secret to check (it's just a lookup key, not itself a trust boundary — an
 // attacker who guesses/forges it still can't produce a valid signature
 // without knowing that deployment's randomly-generated secret).
-app.post('/webhooks/github', async (req, res) => {
-    const hookId = req.headers['x-github-hook-id'];
-    const signature = req.headers['x-hub-signature-256'];
-    const event = req.headers['x-github-event'];
-
-    if (!hookId || !signature || !req.rawBody) {
-        return res.status(400).json({ error: 'Missing webhook headers' });
-    }
-
-    let deployment;
-    try {
+app.post('/webhooks/github', createWebhookReceiver({
+    findDeploymentByHookId: async (hookId) => {
         const [rows] = await pool.execute('SELECT * FROM deployments WHERE github_webhook_id = ? LIMIT 1', [hookId]);
-        if (rows.length === 0) {
-            return res.status(404).json({ error: 'Unknown webhook' });
-        }
-        deployment = rows[0];
-    } catch (e) {
-        console.error('[webhook] DB lookup failed:', e.message);
-        return res.status(500).json({ error: 'Internal error' });
-    }
-
-    if (!verifyWebhookSignature({ rawBody: req.rawBody, signatureHeader: signature, secret: deployment.webhook_secret })) {
-        return res.status(401).json({ error: 'Invalid signature' });
-    }
-
-    if (event === 'ping') {
-        return res.json({ success: true, message: 'pong' });
-    }
-    if (event !== 'push') {
-        return res.json({ success: true, message: `ignored (${event} event)` });
-    }
-
-    const pushedBranch = (req.body?.ref || '').replace('refs/heads/', '');
-    if (pushedBranch !== deployment.branch) {
-        return res.json({ success: true, message: `ignored (push to ${pushedBranch}, this deployment tracks ${deployment.branch})` });
-    }
-
-    const identity = await getLatestGithubIdentity(deployment.github_user_id);
-    if (!identity) {
-        console.error(`[webhook] No active session for user ${deployment.github_user_id} — cannot auto-redeploy ${deployment.project_name}. They need to log in again.`);
-        return res.json({ success: true, message: 'No active session for this project\'s owner — auto-redeploy skipped. Ask them to log in again.' });
-    }
-
-    // Respond right away — GitHub's webhook delivery has its own short timeout,
-    // and a build can take minutes. The redeploy keeps running in the background;
-    // progress shows up in the normal Live Logs / Deployment History UI.
-    // K16: if this project is already deploying, the push is queued and run after it.
-    const state = startWebhookRedeploy(deployment.id);
-    res.json({
-        success: true,
-        message: state === 'queued'
-            ? 'A deployment of this project is running — this push will be deployed right after it'
-            : 'Redeploy triggered'
-    });
-});
+        return rows[0] || null;
+    },
+    verifySignature: verifyWebhookSignature,
+    // Allowlist: a project whose owner is not allowed is never redeployed (logged only).
+    isOwnerAllowed: isAllowedOwner,
+    getIdentity: getLatestGithubIdentity,
+    startRedeploy: startWebhookRedeploy,
+}));
 
 async function loadOwnedWebDeployment(req, res) {
     const user = await getAuthenticatedUser(req);
