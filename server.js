@@ -22,6 +22,10 @@ const { resolveInternalPort } = require('./utils/internalPort');
 const { deleteDeploymentRecords, deleteUserRecords } = require('./utils/deploymentCleanup');
 const { parseAllowedGithubIds, isAllowedGithubId, createAllowlistMiddleware, notAllowedPage } = require('./utils/accessControl');
 const { createWebhookReceiver, runWebhookRedeploy } = require('./utils/webhookReceiver');
+const { createNotifier } = require('./utils/notify');
+const { createWebhookIdentityResolver } = require('./utils/webhookIdentity');
+const { createRedeployAlerts } = require('./utils/redeployAlerts');
+const hubState = require('./utils/hubState');
 
 // Hub access allowlist — fail-closed: an empty or missing list lets nobody in.
 const ALLOWED_GITHUB_IDS = parseAllowedGithubIds(process.env.ALLOWED_GITHUB_IDS);
@@ -91,6 +95,35 @@ const pool = mysql.createPool({
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME
+});
+
+// K45: Telegram alerts (via inbox-bot /api/notify) and the credentials webhook
+// redeploys clone with. All optional: without these env vars the Hub behaves as before.
+const DEPLOY_GITHUB_TOKEN = (process.env.DEPLOY_GITHUB_TOKEN || '').trim();
+const notifier = createNotifier({ url: (process.env.NOTIFY_URL || '').trim(), token: (process.env.NOTIFY_TOKEN || '').trim() });
+const webhookIdentity = createWebhookIdentityResolver({
+    deployToken: DEPLOY_GITHUB_TOKEN,
+    getSessionToken: async (githubUserId) => {
+        const [rows] = await pool.execute(
+            `SELECT github_access_token FROM user_sessions
+             WHERE github_user_id = ? AND expires_at > NOW() AND github_access_token IS NOT NULL
+             ORDER BY expires_at DESC LIMIT 1`,
+            [githubUserId]
+        );
+        return rows.length ? rows[0].github_access_token : null;
+    },
+});
+const { notify } = notifier;
+const redeployAlerts = createRedeployAlerts({
+    notify,
+    deployToken: DEPLOY_GITHUB_TOKEN,
+    deployTokenExpires: (process.env.DEPLOY_GITHUB_TOKEN_EXPIRES || '').trim(),
+    state: {
+        recordPendingRedeploy: (args) => hubState.recordPendingRedeploy(pool, args),
+        takePendingRedeploys: (githubUserId) => hubState.takePendingRedeploys(pool, githubUserId),
+        notifyOnce: (key, text) => hubState.notifyOnce(pool, notify, key, text),
+        scrubExpiredSessionTokens: () => hubState.scrubExpiredSessionTokens(pool),
+    },
 });
 
 // Every non-public request carrying a session for an account that is not on
@@ -236,8 +269,8 @@ async function getAuthenticatedUser(req) {
 }
 
 /**
- * For flows with no JWT to decode from (GitHub webhook deliveries, background
- * cleanup) — finds this user's most recently-issued still-valid session token
+ * For flows with no JWT to decode from (background cleanup; webhook redeploys
+ * use utils/webhookIdentity.js since K45) — finds this user's most recently-issued still-valid session token
  * and fetches their current username live (user_sessions doesn't store it;
  * only the per-login JWT does, and that isn't available here).
  * Returns null if the user has no active session anywhere (fully logged out).
@@ -506,6 +539,10 @@ app.get('/auth/github/callback', async (req, res) => {
 
         res.cookie('session', sessionJwt, sessionCookieOptions());
         res.redirect(`${FRONTEND_URL}/dashboard`);
+
+        // K45 (B1): pushes skipped while this user had no usable credentials run now.
+        redeployAlerts.resumeAfterLogin(String(githubUserId), startWebhookRedeploy)
+            .catch((e) => console.error('[webhook] Resuming skipped pushes after login failed:', e.message));
     } catch (error) {
         console.error(error);
         res.status(500).json({ error: 'GitHub OAuth Failed' });
@@ -980,6 +1017,13 @@ async function runRedeploy(user, deployment, { commitOverride = null, triggeredB
 
     addLog(`🚀 ${triggeredBy === 'rollback' ? 'Rollback' : 'Redeploy'} started for ${deployment.project_name}`);
 
+    // K45: a skipped push of this project needs no resuming at the next login any
+    // more — unless this is a rollback to an older commit: the push is still undeployed.
+    if (!commitOverride) {
+        await hubState.clearPendingRedeploy(pool, deployment.id)
+            .catch((e) => console.error('[webhook] Clearing the pending redeploy failed:', e.message));
+    }
+
     // K15: reuse the container port of this project instead of letting webDeployer
     // default to 80 for repos with their own Dockerfile.
     const { port: internalPort, source: internalPortSource } = await resolveInternalPort(deployment, async (name) => {
@@ -1062,8 +1106,10 @@ function startWebhookRedeploy(deploymentId) {
                 deploymentId,
                 loadDeployment: loadDeploymentById,
                 isOwnerAllowed: isAllowedOwner,
-                getIdentity: getLatestGithubIdentity,
+                resolveIdentity: webhookIdentity.resolve,
                 runRedeploy,
+                onSkipped: redeployAlerts.onSkipped,
+                onWarnings: redeployAlerts.onWarnings,
             });
         } catch (err) {
             console.error(`[webhook] Redeploy failed for deployment ${deploymentId}:`, err.message);
@@ -1095,8 +1141,9 @@ app.post('/webhooks/github', createWebhookReceiver({
     verifySignature: verifyWebhookSignature,
     // Allowlist: a project whose owner is not allowed is never redeployed (logged only).
     isOwnerAllowed: isAllowedOwner,
-    getIdentity: getLatestGithubIdentity,
+    resolveIdentity: webhookIdentity.resolve,
     startRedeploy: startWebhookRedeploy,
+    onSkipped: redeployAlerts.onSkipped,
 }));
 
 async function loadOwnedWebDeployment(req, res) {
@@ -1306,3 +1353,19 @@ const PORT = 3000;
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 });
+
+// K45 housekeeping. Tables first (CI deploys do not run migrations), then the
+// periodic jobs; each run is best-effort and only logs its failures.
+const HOUR_MS = 60 * 60 * 1000;
+function every(ms, label, fn) {
+    const run = () => fn().catch((e) => console.error(`[${label}] failed:`, e.message));
+    run();
+    setInterval(run, ms).unref();
+}
+hubState.ensureTables(pool)
+    .catch((e) => console.error('[startup] Creating the K45 tables failed:', e.message))
+    .finally(() => {
+        every(HOUR_MS, 'sessions', redeployAlerts.scrubSessions);
+        every(6 * HOUR_MS, 'deploy-token', redeployAlerts.checkTokenExpiry);
+    });
+console.log(`[webhook] Redeploy credentials: ${DEPLOY_GITHUB_TOKEN ? 'DEPLOY_GITHUB_TOKEN, then ' : ''}owner session, then public clone; alerts ${notifier.enabled ? 'on' : 'off'}`);

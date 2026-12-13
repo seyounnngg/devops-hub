@@ -3,8 +3,11 @@
  * can be tested without a database, GitHub or Docker.
  *
  * The flow is the one server.js had inline (signature → event → branch →
- * owner session → start/queue), plus one step: a deployment whose owner is
+ * owner credentials → start/queue), plus one step: a deployment whose owner is
  * not on the Hub allowlist is never redeployed — the push is only logged.
+ *
+ * K45: a push that cannot be redeployed for lack of GitHub credentials is
+ * handed to onSkipped (recorded for the owner's next login + Telegram alert).
  */
 
 /**
@@ -12,11 +15,14 @@
  * @param {(hookId: string) => Promise<object|null>} deps.findDeploymentByHookId
  * @param {(args: {rawBody: Buffer, signatureHeader: string, secret: string}) => boolean} deps.verifySignature
  * @param {(githubUserId: string|number) => boolean} deps.isOwnerAllowed
- * @param {(githubUserId: string|number) => Promise<object|null>} deps.getIdentity
+ * @param {(deployment: object) => Promise<{ok: boolean, identity?: object, cause?: string, warnings: string[]}>} deps.resolveIdentity
+ *        K45: which GitHub credential the redeploy would clone with (utils/webhookIdentity.js)
  * @param {(deploymentId: number) => 'started'|'queued'} deps.startRedeploy
+ * @param {(args: {deployment: object, cause: string, commit: string|null}) => Promise<void>} [deps.onSkipped]
+ *        K45: remember the push for the next login and send an alert
  * @param {Console} [deps.log]
  */
-function createWebhookReceiver({ findDeploymentByHookId, verifySignature, isOwnerAllowed, getIdentity, startRedeploy, log = console }) {
+function createWebhookReceiver({ findDeploymentByHookId, verifySignature, isOwnerAllowed, resolveIdentity, startRedeploy, onSkipped = async () => {}, log = console }) {
     return async function githubWebhook(req, res) {
         const hookId = req.headers['x-github-hook-id'];
         const signature = req.headers['x-hub-signature-256'];
@@ -58,10 +64,15 @@ function createWebhookReceiver({ findDeploymentByHookId, verifySignature, isOwne
             return res.json({ success: true, message: 'ignored (this project\'s owner is not allowed on this Hub)' });
         }
 
-        const identity = await getIdentity(deployment.github_user_id);
-        if (!identity) {
-            log.error(`[webhook] No active session for user ${deployment.github_user_id} — cannot auto-redeploy ${deployment.project_name}. They need to log in again.`);
-            return res.json({ success: true, message: 'No active session for this project\'s owner — auto-redeploy skipped. Ask them to log in again.' });
+        // Only checks that some credential works; the background run resolves it
+        // again (and reports deploy-token warnings), since it may run later.
+        const resolved = await resolveIdentity(deployment);
+        if (!resolved.ok) {
+            logSkipped(log, deployment, resolved.cause);
+            res.json({ success: true, message: SKIP_RESPONSES[resolved.cause] || SKIP_RESPONSES.no_session });
+            // After the response: GitHub gives a delivery ~10 s, and the alert may be slow.
+            await reportSkipped(onSkipped, log, { deployment, cause: resolved.cause, commit: req.body?.after || null });
+            return res;
         }
 
         // Respond right away — GitHub's webhook delivery has its own short timeout,
@@ -82,22 +93,55 @@ function createWebhookReceiver({ findDeploymentByHookId, verifySignature, isOwne
  * Background part of a webhook redeploy (also runs for a push queued behind
  * another deployment). Re-reads the row and re-checks the owner, since the
  * allowlist check in the receiver may have happened a deployment ago.
- * @returns {Promise<'deployed'|'gone'|'not_allowed'|'no_session'>}
+ * @returns {Promise<'deployed'|'gone'|'not_allowed'|'skipped'>}
  */
-async function runWebhookRedeploy({ deploymentId, loadDeployment, isOwnerAllowed, getIdentity, runRedeploy, log = console }) {
+async function runWebhookRedeploy({ deploymentId, loadDeployment, isOwnerAllowed, resolveIdentity, runRedeploy, onSkipped = async () => {}, onWarnings = async () => {}, log = console }) {
     const deployment = await loadDeployment(deploymentId);
     if (!deployment) return 'gone'; // deleted meanwhile
     if (!isOwnerAllowed(deployment.github_user_id)) {
         logOwnerNotAllowed(log, deployment);
         return 'not_allowed';
     }
-    const identity = await getIdentity(deployment.github_user_id);
-    if (!identity) {
-        log.error(`[webhook] No active session for user ${deployment.github_user_id} — cannot auto-redeploy ${deployment.project_name}.`);
-        return 'no_session';
+    const resolved = await resolveIdentity(deployment);
+    if (resolved.warnings && resolved.warnings.length) {
+        try {
+            await onWarnings({ deployment, warnings: resolved.warnings, source: resolved.ok ? resolved.identity.source : null });
+        } catch (err) {
+            log.error('[webhook] Reporting deploy-token warnings failed:', err.message);
+        }
     }
-    await runRedeploy(identity, deployment, { triggeredBy: 'webhook' });
+    if (!resolved.ok) {
+        logSkipped(log, deployment, resolved.cause);
+        await reportSkipped(onSkipped, log, { deployment, cause: resolved.cause, commit: null });
+        return 'skipped';
+    }
+    log.log(`[webhook] Redeploying #${deployment.id} ${deployment.project_name} with ${resolved.identity.source} credentials`);
+    await runRedeploy(resolved.identity, deployment, { triggeredBy: 'webhook' });
     return 'deployed';
+}
+
+const SKIP_RESPONSES = {
+    no_session: 'No active session for this project\'s owner — auto-redeploy skipped. It runs at their next login.',
+    session_token_rejected: 'GitHub rejected the owner\'s stored token — auto-redeploy skipped. It runs at their next login.',
+    github_unreachable: 'GitHub API unreachable or erroring — auto-redeploy skipped. It runs at the owner\'s next login.',
+};
+
+const SKIP_LOGS = {
+    no_session: 'No active session',
+    session_token_rejected: 'GitHub rejected the stored session token',
+    github_unreachable: 'GitHub API unreachable or erroring',
+};
+
+function logSkipped(log, deployment, cause) {
+    log.error(`[webhook] ${SKIP_LOGS[cause] || cause} for user ${deployment.github_user_id} — cannot auto-redeploy ${deployment.project_name}. Recorded for their next login.`);
+}
+
+async function reportSkipped(onSkipped, log, args) {
+    try {
+        await onSkipped(args);
+    } catch (err) {
+        log.error('[webhook] Recording / reporting a skipped push failed:', err.message);
+    }
 }
 
 function logOwnerNotAllowed(log, deployment) {
